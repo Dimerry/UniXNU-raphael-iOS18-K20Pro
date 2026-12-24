@@ -122,6 +122,7 @@ jobs:
             curl -fsSL https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz \
               | tar -xz -C /tmp
             sudo install -m 755 /tmp/ccache-4.14.4-darwin/ccache /usr/local/bin/ccache
+            [ -d /opt/homebrew/bin ] && sudo ln -sf /usr/local/bin/ccache /opt/homebrew/bin/ccache   # dxb's PATH uses /opt/homebrew/bin on arm64
           fi
           # build.sh only checks command -v xcodes/gum (Xcode is preinstalled and MACOS_VERSION is set).
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes /usr/local/bin/gum >/dev/null
