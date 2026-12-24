@@ -116,3 +116,28 @@ Notes: omit `sweetfb_holdflush=1` (diagnostic only, causes CPU copy fallbacks). 
    - `recovery` currently holds a test iOS image; flash back TWRP `recovery.before.img` from the one-click
      package backup if a daily Android recovery is wanted (keep `darwin` intact to resume iOS work).
    - Continue iOS work from home by re-flashing a new recovery image via fastboot and booting recovery.
+
+## Addendum — 2026-12-24 evening: stop GitHub Actions builds, continue on MacBook M5
+
+- **Decision: no more GitHub Actions builds.** The fork is kept only as source archive, worklog and existing
+  artifacts. Do not trigger `xnu.yml` (or other workflows) again.
+- Next kernel builds will be done locally on the user's MacBook Air M5 (macOS 27 + latest Xcode).
+  - The xnu-11215 / dxb toolchain in this repo is pinned to the macOS 15.3 / Xcode 16.2 era. On macOS 27 +
+    latest Xcode expect SDK/header/clang differences. Options in order:
+    1. Install Xcode 16.2 alongside the latest Xcode (if it runs on macOS 27) and point `DEVELOPER_DIR` at it.
+    2. If Xcode 16.2 does not run on macOS 27, use a macOS 15 VM (UTM / VMware) on the M5 for the xnu build,
+       or patch the build for the new Xcode/SDK and fix compile errors.
+  - Local build recipe = the steps in `.github/workflows/xnu.yml`: fork main (0bab83ab), pinned
+    `blacktop/darwin-xnu-build` 663906528d1cd5ea8fde7de6f16de73db9511549, copy `xnu/patches-11215/*.patch|*.sh`
+    plus support files (`sweet_scanout.*`, `raphael_dsi.*`, `hakios.*`, `raphael_io80211_stub.cpp`,
+    `sweet_geoblock*`, `sweet_usbctl*`), generate `sweet_geoblock_cn.h` with `tools/geoblock/mk_geoblock_cn.py --fetch`,
+    build `ath10k.o` via `tools/mk-ath10k.py` and link with `KERNEL_EXTRA_OBJECTS`, use ccache at
+    `/opt/homebrew/bin/ccache` on arm64.
+  - Existing GitHub artifacts on the fork (kept for reference, not for new builds):
+    - run `51545508549` `xnu-kernel` = arm64 main build (kb: boots, Wi-Fi scan OK, geoblock=0 OK, but SpringBoard
+      SIGTRAP crash loop; sha256 `eb90a648b1d434670c3ef1c4eebccf064c955c1ed315e9c18ec92ef7332c4eff`).
+    - run `49118917800` Dec-13 kernel (`4b4ddac6...`); the Dec-13 test boot also showed `swaps=0` / SpringBoard
+      crashes in the captured log — recheck `ios18-kernel.log` locally to split segments before concluding.
+- Phone restored for daily use: `boot` = Android (HyperOS 4) unchanged, `dtbo` = stub unchanged, normal power-on
+  goes to Android. `recovery` held a test iOS image; if daily Android recovery is wanted, flash back the TWRP
+  backup `recovery.before.img`. `darwin` keeps the iOS 18 root for later resumption.
