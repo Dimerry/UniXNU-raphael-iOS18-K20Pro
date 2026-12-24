@@ -141,3 +141,5 @@ Notes: omit `sweetfb_holdflush=1` (diagnostic only, causes CPU copy fallbacks). 
 - Phone restored for daily use: `boot` = Android (HyperOS 4) unchanged, `dtbo` = stub unchanged, normal power-on
   goes to Android. `recovery` held a test iOS image; if daily Android recovery is wanted, flash back the TWRP
   backup `recovery.before.img`. `darwin` keeps the iOS 18 root for later resumption.
+
+- **Restored for travel (2026-12-24 evening):** phone boots Android HyperOS 4 (`V816`, `OS4.0.0.16.XPCCNXM`, Android 17, `CP2A.260605.016`); `recovery` flashed back to `images/twrp-original.img` (sha256 `4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf`, readback matches). `boot`, `dtbo`, `super`, `userdata` untouched; `darwin` keeps the iOS 18 root so work can resume at home by flashing a new UniXNU recovery image.
