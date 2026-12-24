@@ -2011,7 +2011,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	 * Some access points wait for the station before they begin the four-way handshake. An
 	 * EAPOL-Start says "we are here": version 1, type 1 (Start), no body.
 	 */
-	if (lx_os_option("wifi_no_eapol_start") == 0) {
+	if (lx_os_option("wifi_no_eapol_start") == 0 && radio->handshake == LX_WPA_NOTHING) {
 		lx_tell("lx: sending EAPOL-Start (sent %u, lost %u)\n", radio->sent, radio->sent_lost);
 		eapol_start(radio);
 		lx_tell("lx: EAPOL-Start send returned (sent %u, lost %u)\n", radio->sent, radio->sent_lost);
@@ -2029,7 +2029,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 			    radio->mgmt, radio->received, radio->received_group, radio->eapol,
 			    (lx_os_nanoseconds() - began) / 1000000ull);
 			/* the start is retried every second, as a supplicant does (three tries) */
-			if (heartbeats <= 15 && lx_os_option("wifi_no_eapol_start") == 0) {
+			if (heartbeats <= 15 && lx_os_option("wifi_no_eapol_start") == 0 && radio->handshake == LX_WPA_NOTHING) {
 				eapol_start(radio);
 			}
 		}
@@ -2106,8 +2106,17 @@ lx_station_join(void)
 	what.ssid_length = (uint8_t)name_length;
 	what.passphrase_length = (uint8_t)passphrase_length;
 	what.security = HAKIOS_STA_WPA2_PSK;
-	lx_os_net_attach(radio->wiphy->perm_addr);
 	error = station_join(radio, &what);
+	if (error == 0) {
+		/*
+		 * Publish en0 only after the association and keys have been installed: if the
+		 * interface appears before that, configd starts DHCP while the handshake is
+		 * still running. (station_join's lx_os_net_link(1) was a no-op before attach;
+		 * attaching with lx_link.up=true gives the interface its link-up event now.)
+		 */
+		lx_os_net_attach(radio->wiphy->perm_addr);
+		lx_os_net_link(1);
+	}
 	explicit_bzero(&what, sizeof(what));
 	return (error);
 }

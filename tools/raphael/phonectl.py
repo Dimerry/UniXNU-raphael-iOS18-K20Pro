@@ -51,11 +51,21 @@ def send(key, command, timeout=3.0):
     """The phone's answer ('OK ...' / 'ERR ...'), or None if nothing answered."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(timeout)
+    payload = ('SWEETCTL %s %s\n' % (key, command)).encode('ascii')
     try:
-        s.sendto(('SWEETCTL %s %s\n' % (key, command)).encode('ascii'), PHONE)
+        s.sendto(payload, PHONE)
         data, _ = s.recvfrom(256)
         return data.decode('ascii', 'replace').strip()
     except OSError:
+        # On some macOS setups Python's sendto gets EHOSTUNREACH on the
+        # point-to-point USB interface while /usr/bin/nc works; fall back to nc.
+        try:
+            r = subprocess.run(['/usr/bin/nc', '-u', '-w', '3', PHONE[0], str(PHONE[1])],
+                               input=payload, capture_output=True, timeout=5)
+            if r.returncode == 0 and r.stdout:
+                return r.stdout.decode('ascii', 'replace').strip()
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         return None
     finally:
         s.close()

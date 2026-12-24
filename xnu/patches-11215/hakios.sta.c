@@ -238,6 +238,11 @@ hakios_sta_ask_power(bool on)
 		lck_mtx_unlock(&sta_lock);
 		return ENXIO;
 	}
+	/* wifid repeats "power on" every time it sees a power event; do not bounce the radio/events for no change */
+	if (sta_on == on) {
+		lck_mtx_unlock(&sta_lock);
+		return 0;
+	}
 	sta_on = on;
 	asked_power = true;
 	asked_power_on = on;
@@ -275,6 +280,15 @@ hakios_sta_ask_join_standing(const struct hakios_sta_join *what)
 	}
 	lck_mtx_unlock(&sta_lock);
 	return error;
+}
+
+/* Record a standing network without asking for a join now (already joined by the driver). */
+void
+hakios_sta_set_standing(const struct hakios_sta_join *what)
+{
+	lck_mtx_lock(&sta_lock);
+	standing = *what;
+	lck_mtx_unlock(&sta_lock);
 }
 
 int

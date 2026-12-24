@@ -321,7 +321,8 @@ lx_link_transmit(mbuf_t packet, size_t length)
 static struct hakios_net_link lx_link = {
 	.name = "the phone's radio (ath11k)",
 	.wireless = true,
-	.up = true,              /* wifid needs SIOCGIFMEDIA to report IFM_ACTIVE during startup */
+	.up = false,             /* wifid needs SIOCGIFMEDIA to report IFM_ACTIVE during startup;
+	                         * link-up (configd DHCP) is announced once a network is joined */
 	.transmit = lx_link_transmit,
 };
 
@@ -341,7 +342,7 @@ lx_os_net_attach(const unsigned char *address)
 	thread_set_thread_name(thread, "wifi-send");
 	thread_deallocate(thread);
 	memcpy(lx_link.address, address, sizeof(lx_link.address));
-	lx_link.up = true;
+	lx_link.up = false;
 	lx_link_attached = hakios_net_attach(&lx_link);
 	if (lx_link_attached) {
 		int published = sweet_net_publish("en0", "en", 0, address, NULL, NULL, NULL, NULL, NULL);

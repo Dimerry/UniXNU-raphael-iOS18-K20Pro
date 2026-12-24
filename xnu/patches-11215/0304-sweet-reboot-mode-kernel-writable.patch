@@ -1,19 +1,72 @@
-sweet_reboot: let kernel callers set kern.sweet_reboot_mode (CTLFLAG_KERN)
+sweet_reboot: give sweet_usbctl a direct setter instead of CTLFLAG_KERN
 
-sysctl_root() refuses a sysctl coming from inside the kernel (kernel_sysctlbyname) with EPERM unless
-the OID carries CTLFLAG_KERN. sweet_usbctl (patch 0303) sets the reboot mode that way before a
-reboot over the USB link, and got EPERM on the phone ("ERR reboot mode not set (1)").
-User space (sysctl -w as root) is unchanged.
+sweet_usbctl set kern.sweet_reboot_mode with kernel_sysctlbyname, which sysctl_root() refuses with
+EPERM unless the OID has CTLFLAG_KERN. Adding CTLFLAG_KERN to the sysctl made iOS 18 SpringBoard
+crash-loop with SIGTRAP at the same dyld address (bisected: kernels with the flag crash, those
+without it run); avoid that flag and add a direct kernel setter sweet_reboot_set_mode() in
+sweet_reboot.c used by sweet_usbctl.c. User-space sysctl access is unchanged.
 
 diff --git a/bsd/dev/sweet_reboot.c b/bsd/dev/sweet_reboot.c
 --- a/bsd/dev/sweet_reboot.c
 +++ b/bsd/dev/sweet_reboot.c
-@@ -126,7 +126,7 @@
+@@ -97,6 +97,20 @@
+ 		return SR_NORMAL;
+ 	}
+ 	return -1;
++}
++
++/* Used by sweet_usbctl.c to set the next reboot mode without kernel_sysctlbyname (no CTLFLAG_KERN). */
++int
++sweet_reboot_set_mode(const char *mode_name)
++{
++	int mode = sr_parse(mode_name);
++
++	if (mode < 0) {
++		return EINVAL;
++	}
++	sr_override = mode;
++	printf("SWEET REBOOT: next reboot mode set to %s\n", sr_name(mode));
++	return 0;
+ }
+ 
+ static int
+@@ -116,13 +130,7 @@
+ 	while (n && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) {
+ 		buf[--n] = 0;
+ 	}
+-	int mode = sr_parse(buf);
+-	if (mode < 0) {
+-		return EINVAL;
+-	}
+-	sr_override = mode;
+-	printf("SWEET REBOOT: next reboot mode set to %s (sysctl)\n", sr_name(mode));
+-	return 0;
++	return sweet_reboot_set_mode(buf);
  }
  
  SYSCTL_PROC(_kern, OID_AUTO, sweet_reboot_mode,
--    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sr_sysctl, "A",
-+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, 0, 0, sr_sysctl, "A",
-     "Reboot mode of the next reboot: bootloader (fastboot), recovery, bergamota, normal");
+diff --git a/bsd/dev/sweet_usbctl.c b/bsd/dev/sweet_usbctl.c
+--- a/bsd/dev/sweet_usbctl.c
++++ b/bsd/dev/sweet_usbctl.c
+@@ -45,8 +45,8 @@
  
- /* PSCI SYSTEM_RESET (SMCCC 1.0): fallback when PS_HOLD does not reset. */
+ extern int reboot_kernel(int howto, char *message);    /* sys/reboot.h, XNU_KERNEL_PRIVATE */
+ extern void delay(int usec);
+-/* bsd/kern/kern_newsysctl.c; no header declares it for this file (bsd/sys/sysctl.h has only the user-space one) */
+-extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++/* bsd/dev/sweet_reboot.c setter (avoids kernel_sysctlbyname needing CTLFLAG_KERN on the sysctl). */
++extern int sweet_reboot_set_mode(const char *mode_name);
+ 
+ static char usbctl_key[65];
+ static size_t usbctl_keylen;
+@@ -221,8 +221,8 @@
+ 		return;
+ 	}
+ 	if (mode != NULL) {
+-		/* Through the sysctl of sweet_reboot.c: a failure leaves no doubt about where the phone would land. */
+-		err = kernel_sysctlbyname("kern.sweet_reboot_mode", NULL, NULL, (void *)(uintptr_t)mode, strlen(mode) + 1);
++		/* Directly through sweet_reboot.c: a failure leaves no doubt about where the phone would land. */
++		err = sweet_reboot_set_mode(mode);
+ 		if (err != 0) {
+ 			snprintf(reply, sizeof(reply), "ERR reboot mode not set (%d)\n", err);
+ 			usbctl_reply(so, from, reply);

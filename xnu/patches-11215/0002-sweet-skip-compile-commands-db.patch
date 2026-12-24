@@ -1,0 +1,23 @@
+--- a/makedefs/MakeInc.kernel
++++ b/makedefs/MakeInc.kernel
+@@ -99,8 +99,8 @@
+ 
+ endif
+ 
+-do_build_all:: do_build_compile_commands_json
+-
++# ccache cache hits do not emit clang's -MJ side files, so building compile_commands.json from
++# them fails; it is only a developer database and is not needed for the kernel.
+ .PHONY: do_build_compile_commands_json
+ 
+ do_build_compile_commands_json: $(TARGET)/compile_commands.json
+@@ -248,8 +248,7 @@
+ endif
+ 
+ $(TARGET)/compile_commands.json: $(addprefix $(TARGET)/,$(foreach component,$(COMPONENT_LIST),$(component)/$(CURRENT_KERNEL_CONFIG)/$(component).filelist))
+-	$(_v)files="$$(sed -e 's/$$/.json/' $(filter %.filelist,$+))"; \
+-	sed -e '1s/^/[\'$$'\n''/' -e '$$s/,$$/\'$$'\n'']/' $$files > compile_commands.json
++	$(_v)echo '[]' > compile_commands.json
+ 
+ # for now, rename LASTDATA_CONST to LAST on static kernel cache builds
+ EXTRA_KC_LINKARGS = -Wl,-rename_segment,__LASTDATA_CONST,__LAST

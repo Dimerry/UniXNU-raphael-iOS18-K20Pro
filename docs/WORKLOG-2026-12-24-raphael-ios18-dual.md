@@ -143,3 +143,70 @@ Notes: omit `sweetfb_holdflush=1` (diagnostic only, causes CPU copy fallbacks). 
   backup `recovery.before.img`. `darwin` keeps the iOS 18 root for later resumption.
 
 - **Restored for travel (2026-12-24 evening):** phone boots Android HyperOS 4 (`V816`, `OS4.0.0.16.XPCCNXM`, Android 17, `CP2A.260605.016`); `recovery` flashed back to `images/twrp-original.img` (sha256 `4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf`, readback matches). `boot`, `dtbo`, `super`, `userdata` untouched; `darwin` keeps the iOS 18 root so work can resume at home by flashing a new UniXNU recovery image.
+
+## Addendum — 2026-12-24 night: local MacBook build with Xcode 27 works; macOS-desktop gating fix (0308)
+
+- **Local build environment set up on the MacBook (macOS 27.3, Xcode 27.3, Apple clang 21), no old Xcode / KDK.**
+  - `tools/xnu-local-build.sh` rewritten for this repo: same recipe as `xnu.yml`, uses the installed Xcode, runs the
+    APNIC geoblock generation, builds `ath10k.o` with `tools/mk-ath10k.py` (linked via `KERNEL_EXTRA_OBJECTS`), applies
+    all patches/support files into dxb, with fatal-patch checks. `--remake` re-runs make on the existing tree;
+    `XNU_SKIP_PATCHES="0297 0298"` leaves matching patches out for bisection.
+  - Local tools live (gitignored) in `research/toolchain/bin`: cmake/ninja from the other toolchains, ccache 4.14.4,
+    Python 3.13, ripgrep; `xnu-deps/` is now ignored. `research/xnu-local/apple-headers/TrustCache/` caches the five
+    `EXTERNAL_HEADERS/TrustCache` headers dxb normally restores from the old git tag (shallow clone has no tag).
+  - Xcode 27/SDK 27 compatibility fixes:
+    - SDK 27 no longer ships `Kernel.framework/PrivateHeaders`: dxb is patched to point `INCFLAGS_PLATFORM` at
+      libplatform's `private/platform` headers staged in `fakeroot/.../Kernel.framework/Versions/A/PrivateHeaders/platform`
+      (the same hook is in `xnu.yml`).
+    - `BOUND_CHECKS=0` in the local script and `xnu.yml`: clang 21 auto-detects `-fbounds-safety` and enables it,
+      which then rejects Skywalk's `__counted_by` flexible-array macros; CI with Xcode 16.2 effectively built with 0.
+    - `tools/mk-ath10k.py` applies every `wifi/lx/ath10k/patches/*.patch`, hashes files without `hashlib.file_digest`
+      (works on Python 3.9), and `wifi/lx/ath10k/patches/no-counted-by.patch` drops the Linux 7.0.14 `ce.h`
+      `__counted_by` annotation that clang 21 rejects.
+    - `xnu.yml` no longer pins Xcode 16.2: `xcode_version` empty uses the runner's selected/default Xcode; the input
+      still selects `/Applications/Xcode_<ver>*.app` if given.
+  - Full local build produced `research/xnu-local/dxb/fakeroot/System/Library/Kernels/kernel.development.sweet`
+    (sha256 `86c5d317c1e3e48b2b013c0dcdbe20d1e5c8f4587a36221986e0c3a755e51775`) with all current patches (0294-0307).
+
+- **Regression hypothesis and fix (new patch 0308-sweet-ios-gate-macos-windowserver.patch).**
+  - The macOS 15.3 desktop-only additions (0296 Quarantine policy, 0297 built-in IOHIDSystem/SweetIOFramebuffer,
+    0298 IOSurfaceRoot + graphics-comm-page/shared-event selectors, 0299 IOMobileFramebuffer selector 29/83, 0300
+    `getService`, 0301 SHA3/SB emulation) were active on iOS 18 too: their gate fell back to `sweetarm64e=1`, which
+    iOS 18 boots also pass for arm64e userland (so `SweetIOHIDSystem` registered an `IOHIDSystem` service and the new
+    IOSurface paths answered iOS 18's IOSurface.framework differently). This is the most likely source of the
+    SpringBoard SIGTRAP loop after the Dec-12/13 merges (old rec-v2 predates all of 0296-0303).
+  - 0308 adds a shared `sweet_macos_enabled()` in `kern_exec.c`: explicit `sweetmacos=1/0` wins; iOS roots
+    (`ufsroot=darwin`) return false; otherwise falls back to `sweetarm64e=1` for macOS desktop. It gates the above
+    macOS pieces (Quarantine policy, IOHIDSystem/IOFramebuffer start, IOSurfaceRoot service + WCS selectors fall back
+    to the old default reply, IOMobileFramebuffer 29/83, `getService` returning NULL, SHA3/SB emulation). Wi-Fi stack,
+    display 0305/0306 fixes, cpufreq 0307, geoblock/usbctl remain active. Pass `sweetmacos=0` explicitly to force off
+    on any other iOS root name, or `sweetmacos=1` for macOS.
+  - Rebuilt kernel with 0308: `out/kernel.development.sweet.ios-gate-macos` (20,363,368 B, sha256
+    `696c93da9a0d6df9966cd042116591a8efd4bb928b2da975e65e26329cddcd86`); baseline before 0308 was sha256 `86c5d317...`.
+  - Next on phone: pack this kernel with `mkboot-raphael.sh`, flash `recovery`, boot with the worklog args (optionally
+    add `sweetmacos=0`): expect no `SWEET SURF: IOSurfaceRoot registered`, no `SWEET Quarantine: "Quarantine" syscall
+    policy registered`, `swaps > 0`, no SpringBoard crash loop. If it still crashes, bisect with
+    `XNU_SKIP_PATCHES` (next: 0302 ext-resolver / 0303 sentinel) on the now-local build.
+
+## Addendum — 2026-12-25: iOS-only build, SIGTRAP root cause, Wi-Fi works, Bluetooth port WIP
+
+- The macOS desktop additions (0296–0303 macOS pieces) and the 0308 gate were removed from the iOS build; the
+  local build script and `xnu.yml` now skip them by default, and 0308 was deleted.
+- SpringBoard SIGTRAP at unslid `0x1a3332e30` was triggered by the old 0304 `CTLFLAG_KERN` sysctl and independently
+  by 0307 cpufreq with scheduler core steering (`sweetamp=1`). New 0304 uses a direct `sweet_reboot_set_mode()`;
+  with 0307 and `sweetamp=0` SpringBoard is stable and unlock is fast, while 0307 remains skipped by default for now.
+- `phonectl.py` falls back to `/usr/bin/nc` when Python UDP sends fail on the USB point-to-point link; reboot over
+  USB was verified.
+- Wi-Fi: `xnu/patches-11215/hakios.wifi.c` got `wifi_ssid`/`wifi_psk` test fallbacks and a "don't rejoin if already
+  joined" standing-network fix; `wifi/lx/src/lx_80211.c` stops sending `EAPOL-Start` after the handshake has begun
+  (that frame crashed WLAN firmware), attaches the interface after join, and `hakios.lx.c` keeps the radio link down
+  until associated. `0310-sweet-net-wifi-dhcp.patch` only marks static links as `HiddenConfiguration` so configd runs
+  DHCP for en0; `hakios.sta.c` suppresses duplicate power events/rejoin loops. Verified on ASUS (WPA3 SAE/PMF):
+  DHCP 192.168.1.19, gateway 192.168.1.200, ping and TCP/22 reachable from the Mac.
+- Bluetooth WIP: `0311-raphael-bt-wcn3990.patch` ports the beryllium WCN3990 bring-up to raphael (UART13/QUP wrapper2
+  at 0xc8c000, GCC 0x52014, TLMM gpio43–46, ldoa7+ldoc2 rails, UFS bluetooth-partition firmware/MAC fallback,
+  HWCG-aware clock check). First probe read wrapper2 clocks correctly but treated the S/HWCG branch as off; fixed in
+  the patch. Hardware validation of the fixed build is still pending (the phone became unresponsive during the
+  previous test and was rebooted back to Android).
+- Known remaining issues: lock-screen/home wallpaper is black after the lock-screen frame-drop work (PhotoPoster /
+  PosterBoard path), some Settings icons are missing on all iOS 18 kernels, and Bluetooth needs the next hardware run.

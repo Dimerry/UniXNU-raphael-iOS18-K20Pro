@@ -1,0 +1,367 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -354,6 +354,7 @@
+ static const struct { const char *res; unsigned lo, hi; } rh_wcn_rails[] = {
+ 	{ "ldoa5", 800, 800 }, { "ldoa7", 1800, 1800 }, { "ldoa17", 1304, 1304 },
+ 	{ "ldoa23", 3300, 3312 }, { "ldoa25", 3300, 3312 },
++	{ "ldoc2", 1304, 1304 },      /* raphael BT/WLAN PA rail (PM8150L L2) */
+ };
+ 
+ /* Read-only: RSC geometry check, cmd-db lookup, no TCS access. */
+@@ -376,7 +377,7 @@
+ sweet_rpmh_vreg_set(const char *res, unsigned mv, bool enable)
+ {
+ 	unsigned i;
+-	if (!sweet_board_beryllium() || !res) {
++	if ((!sweet_board_beryllium() && !sweet_board_raphael()) || !res) {
+ 		return EINVAL;
+ 	}
+ 	for (i = 0; i < sizeof(rh_wcn_rails) / sizeof(rh_wcn_rails[0]); ++i) {
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -409,8 +409,8 @@
+ /* Register bases (mainline sdm845.dtsi, live DT where noted) */
+ #define WL_GCC_PA       0x00100000u     /* gcc: reg 0x100000 */
+ #define WL_GCC_SIZE     0x00090000u     /* up to 0x18a154 (mss axi) */
+-#define WL_TLMM_E_PA    0x03500000u     /* TLMM 0x3400000 + EAST 0x100000 */
+-#define WL_SE6_PA       0x00898000u     /* uart6 (BT): qup wrap0 SE6, live DT qup_uart@898000 */
++#define WL_TLMM_E_PA    (wl.tlmm_pa)    /* beryllium 0x03500000, raphael 0x03100000 */
++#define WL_SE6_PA       (wl.se_pa)      /* beryllium UART6 0x00898000, raphael UART13 0x00c8c000 */
+ #define WL_SMMU_PA      0x15000000u     /* apps_smmu */
+ #define WL_SMEM_PA      0x86000000u     /* smem reserved-memory */
+ #define WL_SMEM_SIZE    0x00200000u
+@@ -418,16 +418,16 @@
+ #define WL_SMEM_HWLOCK  3u
+ 
+ /* GCC */
+-#define GCC_VOTE_WRAP0  0x5200cu        /* hlos1 vote enable */
+-#define VOTE_M_AHB      (1u << 6)       /* gcc_qupv3_wrap_0_m_ahb_clk, CBCR 0x17004 */
+-#define VOTE_S_AHB      (1u << 7)       /* gcc_qupv3_wrap_0_s_ahb_clk, CBCR 0x17008 */
+-#define VOTE_S6         (1u << 16)      /* gcc_qupv3_wrap0_s6_clk,     CBCR 0x17750 */
+-#define CBCR_M_AHB      0x17004u
+-#define CBCR_S_AHB      0x17008u
+-#define CBCR_S6         0x17750u
+-#define RCG_S6          0x17754u        /* gcc_qupv3_wrap0_s6_clk_src */
++#define GCC_VOTE_WRAP0  (wl.gcc_vote)   /* beryllium 0x5200c, raphael 0x52014 */
++#define VOTE_M_AHB      (wl.vote_m)
++#define VOTE_S_AHB      (wl.vote_s)
++#define VOTE_S6         (wl.vote_se)
++#define CBCR_M_AHB      (wl.cbcr_m)
++#define CBCR_S_AHB      (wl.cbcr_s)
++#define CBCR_S6         (wl.cbcr_se)
++#define RCG_S6          (wl.rcg_se)     /* gcc_qupv3_wrapN_sE_clk_src */
+ #define GPLL0_HZ        600000000ull    /* gcc-sdm845.c gpll0 (UNVERIFIED on hw; table print checks it) */
+-#define WL_QUP0_PA      0x008c0000u     /* geniqup wrapper 0 (QUP_HW_VER_REG at +4) */
++#define WL_QUP0_PA      (wl.qup_pa)     /* geniqup wrapper (QUP_HW_VER_REG at +4) */
+ #define QUP_HW_VER_REG  0x004u
+ #define QUP_SE_VERSION_2_5      0x20050000u     /* qcom-geni-se.h: oversampling halves from here */
+ #define XO_HZ           19200000ull
+@@ -436,7 +436,6 @@
+ #define PLL_MODE        0x00u
+ #define PLL_L_VAL       0x04u
+ #define PLL_USER_CTL    0x0cu
+-#define PLL_FRAC        0x38u
+ #define PLL_LOCK_DET    (1u << 31)
+ 
+ /* RCG registers relative to cmd_rcgr (clk-rcg2.c) */
+@@ -531,9 +530,41 @@
+ 
+ #define QCA_POWER_ON_PULSE      0xfcu   /* btqca.h QCA_WCN3990_POWERON_PULSE */
+ #define QCA_POWER_OFF_PULSE     0xc0u   /* btqca.h QCA_WCN3990_POWEROFF_PULSE */
++
++struct wl_pin { unsigned pin, pull, drive; const char *role; };
++struct wl_rail { const char *res; unsigned mv; };
++
++/* mainline sdm845.dtsi qup_uart6_4pin (beryllium); function qup6 = mux 1 */
++static const struct wl_pin beryllium_uart_pins[] = {
++	{ 45, 1 /* pull-down */, 0 /* 2 mA */, "CTS" },
++	{ 46, 0 /* bias-disable */, 0, "RFR" },
++	{ 47, 0, 0, "TX" },
++	{ 48, 3 /* pull-up */, 0, "RX" },
++};
++/* Raphael live DT qup-uart13-{cts,rts,tx,rx}-state on gpio43..46; function qup13 = mux 1 */
++static const struct wl_pin raphael_uart_pins[] = {
++	{ 43, 0 /* cts bias-disable */, 0, "CTS" },
++	{ 44, 1 /* rts pull-down */, 0, "RFR" },
++	{ 45, 3 /* tx pull-up */, 0, "TX" },
++	{ 46, 0 /* rx bias-disable */, 0, "RX" },
++};
++static const struct wl_rail beryllium_bt_rails[] = {
++	{ "ldoa7", 1800 }, { "ldoa17", 1304 }, { "ldoa25", 3300 },
++};
++/* raphael live DT /bt-wcn3990: vdd core ldoa7 1.8V, vdd pa ldoc2 1.304V */
++static const struct wl_rail raphael_bt_rails[] = {
++	{ "ldoa7", 1800 }, { "ldoc2", 1304 },
++};
+ 
+ static struct {
+ 	vm_offset_t gcc, tlmm, se, smmu, smem, mutex, wrap;
++	vm_offset_t tlmm_pa, se_pa, qup_pa;
++	uint32_t gcc_vote, vote_m, vote_s, vote_se, cbcr_m, cbcr_s, cbcr_se, rcg_se, pll_frac;
++	unsigned qup_func;
++	const struct wl_pin *uart_pins;
++	const struct wl_rail *bt_rails;
++	unsigned bt_nrails;
++	bool raphael;
+ 	uint32_t vote_before;           /* GCC_VOTE_WRAP0 before we touched it */
+ 	unsigned os;                    /* UART oversampling: 32, or 16 on QUP >= 2.5 */
+ 	int rcg_row;                    /* ftbl row currently programmed, -1 = untouched */
+@@ -628,13 +659,15 @@
+ cbcr_on(uint32_t off)
+ {
+ 	uint32_t v = wl_rd(wl.gcc, off);
+-	return v != 0xffffffffu && !(v & (1u << 31));
++	/* Bit 31 is CLK_OFF; in HWCG mode (bit 1 of CBCR) the branch is enabled even while
++	 * the status reads off (Linux clk-branch.c clk_branch_in_hwcg_mode). */
++	return v != 0xffffffffu && (!(v & (1u << 31)) || (v & (1u << 1)));
+ }
+ 
+ static void
+ wl_dump_gcc(void)
+ {
+-	static const struct { const char *name; uint32_t off; } clk[] = {
++	const struct { const char *name; uint32_t off; } clk[] = {
+ 		{ "wrap0 m_ahb", CBCR_M_AHB }, { "wrap0 s_ahb", CBCR_S_AHB }, { "wrap0 s6", CBCR_S6 },
+ 		{ "mss cfg_ahb", 0x8a000 }, { "mss q6_memnoc_axi", 0x8a154 }, { "mss snoc_axi", 0x8a150 },
+ 		{ "mss mfab_axis", 0x8a004 }, { "boot_rom_ahb", 0x38004 }, { "prng_ahb", 0x34004 },
+@@ -687,12 +720,13 @@
+ static void
+ wl_dump_gpio(void)
+ {
+-	static const char *const role[] = { "CTS", "RFR", "TX", "RX" };
+ 	for (unsigned i = 0; i < 4; i++) {
+-		uint32_t cfg = wl_rd(wl.tlmm, (45 + i) * 0x1000u);
+-		uint32_t io = wl_rd(wl.tlmm, (45 + i) * 0x1000u + 4);
+-		printf("SWEET WLAN: TLMM EAST gpio%u (%s) ctl=%#x func=%u pull=%u drv=%u oe=%u in=%u\n",
+-		    45 + i, role[i], cfg, (cfg >> 2) & 0xf, cfg & 3, (cfg >> 6) & 7, (cfg >> 9) & 1, io & 1);
++		unsigned pin = wl.uart_pins[i].pin;
++		uint32_t cfg = wl_rd(wl.tlmm, pin * 0x1000u);
++		uint32_t io = wl_rd(wl.tlmm, pin * 0x1000u + 4);
++		printf("SWEET WLAN: TLMM %s gpio%u (%s) ctl=%#x func=%u pull=%u drv=%u oe=%u in=%u\n",
++		    wl.raphael ? "SM8150" : "EAST", pin, wl.uart_pins[i].role, cfg, (cfg >> 2) & 0xf,
++		    cfg & 3, (cfg >> 6) & 7, (cfg >> 9) & 1, io & 1);
+ 	}
+ }
+ 
+@@ -959,14 +993,6 @@
+ 
+ /* ------------------------------------------------ TLMM: qup6 UART pins */
+ 
+-/* mainline sdm845.dtsi qup_uart6_4pin (what beryllium.dtsi uses); function qup6 = mux 1 */
+-static const struct { unsigned pin, pull, drive; const char *role; } wl_uart_pins[] = {
+-	{ 45, 1 /* pull-down */, 0 /* 2 mA */, "CTS" },
+-	{ 46, 0 /* bias-disable */, 0, "RFR" },
+-	{ 47, 0, 0, "TX" },
+-	{ 48, 3 /* pull-up */, 0, "RX" },
+-};
+-#define WL_QUP6_FUNC    1u
+ #define TLMM_FUNC_PULL_DRV_MASK 0x1ffu      /* pull [1:0], func [5:2], drive [8:6]; bit 9 (OE) kept */
+ 
+ static bool
+@@ -974,22 +1000,22 @@
+ {
+ 	bool ok = true;
+ 	for (unsigned i = 0; i < 4; i++) {
+-		uint32_t off = wl_uart_pins[i].pin * 0x1000u;
++		uint32_t off = wl.uart_pins[i].pin * 0x1000u;
+ 		uint32_t cfg = wl_rd(wl.tlmm, off);
+ 		if (cfg == 0xffffffffu) {
+-			printf("SWEET WLAN: TLMM gpio%u reads all ones: stop\n", wl_uart_pins[i].pin);
++			printf("SWEET WLAN: TLMM gpio%u reads all ones: stop\n", wl.uart_pins[i].pin);
+ 			return false;
+ 		}
+ 		wl.pin_orig[i] = cfg;
+ 	}
+ 	wl.pins_saved = true;
+ 	for (unsigned i = 0; i < 4; i++) {
+-		uint32_t off = wl_uart_pins[i].pin * 0x1000u;
+-		uint32_t cfg = (wl.pin_orig[i] & ~TLMM_FUNC_PULL_DRV_MASK) | (WL_QUP6_FUNC << 2) |
+-		    wl_uart_pins[i].pull | (wl_uart_pins[i].drive << 6);
++		uint32_t off = wl.uart_pins[i].pin * 0x1000u;
++		uint32_t cfg = (wl.pin_orig[i] & ~TLMM_FUNC_PULL_DRV_MASK) | (wl.qup_func << 2) |
++		    wl.uart_pins[i].pull | (wl.uart_pins[i].drive << 6);
+ 		printf("SWEET WLAN: TLMM gpio%u (%s): was %#x -> func %u pull %u drive %u mA\n",
+-		    wl_uart_pins[i].pin, wl_uart_pins[i].role, wl.pin_orig[i], WL_QUP6_FUNC,
+-		    wl_uart_pins[i].pull, 2 * (wl_uart_pins[i].drive + 1));
++		    wl.uart_pins[i].pin, wl.uart_pins[i].role, wl.pin_orig[i], wl.qup_func,
++		    wl.uart_pins[i].pull, 2 * (wl.uart_pins[i].drive + 1));
+ 		ok &= wl_wrv(wl.tlmm, "TLMM", off, cfg, TLMM_FUNC_PULL_DRV_MASK);
+ 	}
+ 	return ok;
+@@ -1002,7 +1028,7 @@
+ 		return;
+ 	}
+ 	for (unsigned i = 0; i < 4; i++) {
+-		(void)wl_wrv(wl.tlmm, "TLMM(restore)", wl_uart_pins[i].pin * 0x1000u, wl.pin_orig[i],
++		(void)wl_wrv(wl.tlmm, "TLMM(restore)", wl.uart_pins[i].pin * 0x1000u, wl.pin_orig[i],
+ 		    TLMM_FUNC_PULL_DRV_MASK);
+ 	}
+ 	wl.pins_saved = false;
+@@ -1054,7 +1080,14 @@
+ wl_gpll0_check(void)
+ {
+ 	uint32_t mode = wl_rd(wl.gcc, PLL_MODE), l = wl_rd(wl.gcc, PLL_L_VAL);
+-	uint32_t user = wl_rd(wl.gcc, PLL_USER_CTL), frac = wl_rd(wl.gcc, PLL_FRAC) & 0xffffu;
++	if (wl.raphael) {
++		/* SM8150 GPLL0 (TRION) is left at 600 MHz / even 300 MHz by the boot chain. */
++		wl_gpll0_main_hz = GPLL0_HZ;
++		wl_gpll0_even_hz = GPLL0_HZ / 2;
++		printf("SWEET WLAN: SM8150 GPLL0 nominal 600 MHz / GPLL0_OUT_EVEN 300 MHz\n");
++		return true;
++	}
++	uint32_t user = wl_rd(wl.gcc, PLL_USER_CTL), frac = wl_rd(wl.gcc, wl.pll_frac) & 0xffffu;
+ 	unsigned pd = (user >> 8) & 0xf;
+ 	unsigned div = pd == 0 ? 1 : pd == 1 ? 2 : pd == 3 ? 4 : pd == 7 ? 8 : 0;
+ 	uint64_t main_hz = XO_HZ * (l & 0xffffu) + ((XO_HZ * frac) >> 16);
+@@ -1301,7 +1334,7 @@
+ {
+ 	uint32_t pin[4];
+ 	for (unsigned i = 0; i < 4; i++) {
+-		pin[i] = wl_rd(wl.tlmm, (45 + i) * 0x1000u + 4) & 1;
++		pin[i] = wl_rd(wl.tlmm, wl.uart_pins[i].pin * 0x1000u + 4) & 1;
+ 	}
+ 	printf("SWEET WLAN: BT flow (%s) at %u ms: baud %u tx_trans_cfg %#x (CTS %s) rx_trans_cfg %#x manual_rfr %#x "
+ 	    "ios %#x (CTS pin %s) gpio in: CTS %u RFR %u TX %u RX %u, s_status %#x rx_fifo %#x\n", label,
+@@ -2201,6 +2234,40 @@
+ }
+ 
+ /* Linux name first, then Android's file names */
++/* Load a Bluetooth firmware file from the bluetooth UFS partition (image/<name> on FAT16). */
++static bool
++wl_bt_part_load(const char *name, void **buf, size_t *len)
++{
++	static struct wl_fat fat;
++	static int mount_err = -999;
++	uint32_t cl = 0, size = 0;
++	char path[64];
++
++	if (mount_err == -999) {
++		mount_err = fat_mount(&fat, "bluetooth");
++		printf("SWEET WLAN: BT fw: bluetooth partition FAT16 mount: %d\n", mount_err);
++	}
++	if (mount_err) {
++		return false;
++	}
++	snprintf(path, sizeof(path), "image/%s", name);
++	if (fat_open(&fat, path, &cl, &size) != 0 || size == 0 || size > 0x40000u) {
++		return false;
++	}
++	void *copy = kalloc_data(size, Z_WAITOK | Z_ZERO);
++	if (copy == NULL) {
++		return false;
++	}
++	if (fat_read_chain(&fat, cl, 0, copy, size) != 0) {
++		kfree_data(copy, size);
++		return false;
++	}
++	*buf = copy;
++	*len = size;
++	printf("SWEET WLAN: BT fw: loaded %s (%u bytes) from bluetooth:%s\n", name, size, path);
++	return true;
++}
++
+ static bool
+ wl_qca_fw_load(const char *name, const char *fallback, void **buf, size_t *len)
+ {
+@@ -2208,6 +2275,9 @@
+ 		printf("SWEET WLAN: BT fw: loaded %s (%u bytes)\n", name, (unsigned)*len);
+ 		return true;
+ 	}
++	if (wl_bt_part_load(name, buf, len)) {
++		return true;
++	}
+ 	if (strcmp(name, fallback) == 0) {
+ 		printf("SWEET WLAN: BT fw: %s not found in /usr/standalone/firmware/sweet/\n", name);
+ 		return false;
+@@ -2217,6 +2287,9 @@
+ 		printf("SWEET WLAN: BT fw: loaded %s (%u bytes)\n", fallback, (unsigned)*len);
+ 		return true;
+ 	}
++	if (wl_bt_part_load(fallback, buf, len)) {
++		return true;
++	}
+ 	printf("SWEET WLAN: BT fw: %s not found either\n", fallback);
+ 	return false;
+ }
+@@ -2665,10 +2738,6 @@
+ 		}
+ 	}
+ }
+-
+-static const struct { const char *res; unsigned mv; } wl_bt_rails[] = {
+-	{ "ldoa7", 1800 }, { "ldoa17", 1304 }, { "ldoa25", 3300 },
+-};
+ 
+ static void
+ wl_bt(void)
+@@ -2694,9 +2763,9 @@
+ 		goto out_restore;
+ 	}
+ 	wl_baud_plan();
+-	for (n = 0; n < sizeof(wl_bt_rails) / sizeof(wl_bt_rails[0]); n++) {
+-		err = sweet_rpmh_vreg_set(wl_bt_rails[n].res, wl_bt_rails[n].mv, true);
+-		printf("SWEET WLAN: rail %s %u mV -> %d\n", wl_bt_rails[n].res, wl_bt_rails[n].mv, err);
++	for (n = 0; n < wl.bt_nrails; n++) {
++		err = sweet_rpmh_vreg_set(wl.bt_rails[n].res, wl.bt_rails[n].mv, true);
++		printf("SWEET WLAN: rail %s %u mV -> %d\n", wl.bt_rails[n].res, wl.bt_rails[n].mv, err);
+ 		if (err) {
+ 			goto out_restore;
+ 		}
+@@ -2769,8 +2838,7 @@
+ 	 * after voting ldoa7 (1.8 V) off, so something else on the board needs it
+ 	 * (0117 made keep=1 the default; 0118 removes the off path and sweetwlankeep).
+ 	 */
+-	printf("SWEET WLAN: rails left on (%u of %u voted by this stage)\n", n,
+-	    (unsigned)(sizeof(wl_bt_rails) / sizeof(wl_bt_rails[0])));
++	printf("SWEET WLAN: rails left on (%u of %u voted by this stage)\n", n, wl.bt_nrails);
+ 	wl_rx_stop();
+ 	wl_se_clk_restore();
+ 	wl_rcg_restore();
+@@ -2810,9 +2878,46 @@
+ 	unsigned stage = 0, delay_s = 90;
+ 	thread_t thread;
+ 
+-	if (wl.started || !sweet_board_beryllium()) {
++	if (wl.started || (!sweet_board_beryllium() && !sweet_board_raphael())) {
+ 		return;
+ 	}
++	wl.raphael = sweet_board_raphael();
++	if (wl.raphael) {
++		/* Redmi K20 Pro SM8150: BT UART13 (SE3 of QUPv3 wrapper 2) at 0xc8c000, TLMM 0x3100000 */
++		wl.tlmm_pa = 0x03100000u;
++		wl.se_pa = 0x00c8c000u;
++		wl.qup_pa = 0x00cc0000u;
++		wl.gcc_vote = 0x52014u;
++		wl.vote_m = 1u << 2;
++		wl.vote_s = 1u << 1;
++		wl.vote_se = 1u << 7;
++		wl.cbcr_m = 0x1e004u;
++		wl.cbcr_s = 0x1e008u;
++		wl.cbcr_se = 0x1e4d4u;
++		wl.rcg_se = 0x1e4d8u;
++		wl.pll_frac = 0x40u;
++		wl.qup_func = 1u;
++		wl.uart_pins = raphael_uart_pins;
++		wl.bt_rails = raphael_bt_rails;
++		wl.bt_nrails = sizeof(raphael_bt_rails) / sizeof(raphael_bt_rails[0]);
++	} else {
++		wl.tlmm_pa = 0x03500000u;
++		wl.se_pa = 0x00898000u;
++		wl.qup_pa = 0x008c0000u;
++		wl.gcc_vote = 0x5200cu;
++		wl.vote_m = 1u << 6;
++		wl.vote_s = 1u << 7;
++		wl.vote_se = 1u << 16;
++		wl.cbcr_m = 0x17004u;
++		wl.cbcr_s = 0x17008u;
++		wl.cbcr_se = 0x17750u;
++		wl.rcg_se = 0x17754u;
++		wl.pll_frac = 0x38u;
++		wl.qup_func = 1u;
++		wl.uart_pins = beryllium_uart_pins;
++		wl.bt_rails = beryllium_bt_rails;
++		wl.bt_nrails = sizeof(beryllium_bt_rails) / sizeof(beryllium_bt_rails[0]);
++	}
+ 	(void)PE_parse_boot_argn("sweetwlan", &stage, sizeof(stage));
+ 	if (stage == 0) {
+ 		return;                 /* off by default: no log line, no mapping */

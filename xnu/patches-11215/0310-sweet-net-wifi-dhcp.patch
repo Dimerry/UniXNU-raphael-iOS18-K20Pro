@@ -1,0 +1,36 @@
+--- a/iokit/Kernel/arm/SweetNetwork.cpp
++++ b/iokit/Kernel/arm/SweetNetwork.cpp
+@@ -260,15 +260,29 @@
+ 	intf->setProperty("BSD Name", bsd_name);
+ 	intf->setProperty("IOInterfaceNamePrefix", prefix);
+ 	intf->setProperty("IOInterfaceUnit", (unsigned long long)unit, 32);
+-	intf->setProperty("HiddenConfiguration", kOSBooleanTrue);
++	/*
++	 * HiddenConfiguration marks an Apple pre-configured interface whose IPv4 method
++	 * comes from NetworkConfigurationOverrides. Static links (ue0) want that; a radio
++	 * (en0, no address given here) must stay a normal interface so configd creates a
++	 * DHCP service for it. (With HiddenConfiguration and no override configd made no
++	 * IPv4 configuration at all and never ran DHCP.)
++	 */
++	const bool fixed = (ip != NULL && ip[0] != '\0' && router != NULL && router[0] != '\0');
++	if (fixed) {
++		intf->setProperty("HiddenConfiguration", kOSBooleanTrue);
++	}
+ 	intf->setProperty("IO80211InterfaceRole", "Infrastructure");
+ 	intf->setProperty("IOInterfaceName", bsd_name);
+-	sweet_net_set_overrides(intf, ip, mask, router, dns1, dns2);
++	if (fixed) {
++		sweet_net_set_overrides(intf, ip, mask, router, dns1, dns2);
++	}
+ 	bool intf_ok = sweet_net_attach(intf, ctrl);
+ 	ctrl->release();
+ 
+-	IOLog("SWEET NET: IOKit interface %s %s (built-in, pre-configured %s via %s, DNS %s %s, stack %s)\n",
+-	    bsd_name, intf_ok ? "published" : "NOT published", ip, router, dns1, dns2,
++	IOLog("SWEET NET: IOKit interface %s %s (built-in, %s %s via %s, DNS %s %s, stack %s)\n",
++	    bsd_name, intf_ok ? "published" : "NOT published",
++	    fixed ? "pre-configured" : "DHCP",
++	    fixed ? ip : "", fixed ? router : "", fixed ? dns1 : "", fixed ? dns2 : "",
+ 	    stack_published ? "up" : "missing");
+ 	return intf_ok ? 1 : 0;
+ }

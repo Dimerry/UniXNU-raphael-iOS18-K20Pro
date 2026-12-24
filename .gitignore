@@ -1,4 +1,5 @@
 # Build trees / checkouts (filled by the CI or local runs, never committed)
+xnu-deps/
 unixnu/
 uefi/
 guacamole-ref/

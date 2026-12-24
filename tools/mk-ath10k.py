@@ -44,7 +44,11 @@ def archive(name):
         tmp = p.with_suffix(p.suffix + '.partial')
         run(['curl', '--fail', '--location', '--max-time', '180', url, '-o', tmp])
         tmp.replace(p)
-    if hashlib.file_digest(p.open('rb'), 'sha256').hexdigest() != sha:
+    h = hashlib.sha256()
+    with p.open('rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    if h.hexdigest() != sha:
         raise RuntimeError(f'Checksum mismatch: {p}')
     return p
 
@@ -134,7 +138,7 @@ def driver_build():
                                'linux-7.0.14/drivers/net/wireless/ath/regd_common.h',
                                'linux-7.0.14/drivers/net/wireless/ath/dfs_pattern_detector.h',
                                'linux-7.0.14/drivers/net/wireless/ath/spectral_common.h',
-                               'linux-7.0.14/drivers/net/wireless/ath/ath.h'], [W / 'ath10k/patches/icnss-bootstrap.patch'])
+                               'linux-7.0.14/drivers/net/wireless/ath/ath.h'], sorted((W / 'ath10k/patches').glob('*.patch')))
     objdir = B / 'obj'; objdir.mkdir(exist_ok=True)
     flags = shlex.split(os.environ.get('CC', 'clang')) + ['-target', TARGET, '-mkernel',
         '-mgeneral-regs-only', '-fno-builtin', '-fno-common', '-ffreestanding', '-fno-strict-aliasing',

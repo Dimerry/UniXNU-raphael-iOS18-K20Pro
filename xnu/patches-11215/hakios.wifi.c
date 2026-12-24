@@ -3417,6 +3417,7 @@ static bool wlfw_connected;
 static uint32_t wlfw_next_node, wlfw_next_port;
 static bool icnss_mac_valid;
 static uint8_t icnss_mac[6];
+static bool hakios_wifi_mac_bootarg(uint8_t bytes[6]);
 
 static void
 wlfw_service(__unused void *context, bool arrived, __unused uint32_t service, __unused uint32_t version, __unused uint32_t instance,
@@ -4355,6 +4356,11 @@ icnss_mac_address(struct hakios_qrtr_port *port)
 		}
 		memcpy(icnss_mac, reply.bytes, sizeof(icnss_mac)); icnss_mac_valid = true;
 		printf("wifi: DMS supplied a valid WLAN station address\n");
+		uint8_t over[6];
+		if (hakios_wifi_mac_bootarg(over)) {
+			memcpy(icnss_mac, over, sizeof(icnss_mac));
+			printf("wifi: wifi_mac boot argument overrides the WLAN station address\n");
+		}
 	}
 	uint8_t request[9] = { 0x10, 6, 0 };
 	memcpy(request + 3, icnss_mac, sizeof(icnss_mac));
@@ -5250,17 +5256,14 @@ hakios_wifi_driver_file(const char *name, uint64_t *size)
  * between -- and is nowhere in these sources. The log says that one was given and how long it
  * was, not which.
  */
-bool
-hakios_wifi_radio_address(uint8_t *address)
+static bool
+hakios_wifi_mac_bootarg(uint8_t bytes[6])
 {
-	if (hakios_is_raphael() && icnss_mac_valid) { memcpy(address, icnss_mac, sizeof(icnss_mac)); return true; }
 	char text[32] = "";
-	uint8_t bytes[6];
 	unsigned count = 0, digits = 0, value = 0;
 	bool good;
 
 	if (!PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) || text[0] == 0) {
-		printf("wifi: %u: the driver asks for the radio's address: none was given (wifi_mac)\n", step);
 		return false;
 	}
 	good = true;
@@ -5281,10 +5284,21 @@ hakios_wifi_radio_address(uint8_t *address)
 			break;
 		}
 	}
-	good = good && count == 6 && !(bytes[0] & 1) && (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) != 0;
-	printf("wifi: %u: the driver asks for the radio's address: one was given, %lu characters, %s\n", step,
-	    (unsigned long)strlen(text), good ? "six bytes: it is the radio's for this run" : "WHICH IS NOT A STATION'S ADDRESS: "
-	    "not used");
+	return good && count == 6 && !(bytes[0] & 1) && (bytes[0] | bytes[1] | bytes[2] | bytes[3] | bytes[4] | bytes[5]) != 0;
+}
+
+bool
+hakios_wifi_radio_address(uint8_t *address)
+{
+	if (hakios_is_raphael() && icnss_mac_valid) { memcpy(address, icnss_mac, sizeof(icnss_mac)); return true; }
+	char text[32] = "";
+	uint8_t bytes[6];
+	bool given = PE_parse_boot_arg_str("wifi_mac", text, sizeof(text)) && text[0] != 0;
+	bool good = given && hakios_wifi_mac_bootarg(bytes);
+
+	printf("wifi: %u: the driver asks for the radio's address: %s\n", step,
+	    !given ? "none was given (wifi_mac)" : good ? "six bytes from wifi_mac: it is the radio's for this run" :
+	    "wifi_mac is NOT a station's address: not used");
 	if (good) {
 		memcpy(address, bytes, sizeof(bytes));
 	}
@@ -5306,6 +5320,25 @@ hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, u
 	uint8_t *where[2] = { name, passphrase };
 
 	if (file == NULL) {
+		/*
+		 * Testing convenience when the root volume has no fw/network yet: take the
+		 * network name and passphrase from wifi_ssid=/wifi_psk= boot arguments.
+		 * (The production path remains the root-volume file.)
+		 */
+		char ssid_arg[33] = "", psk_arg[64] = "";
+		if (PE_parse_boot_arg_str("wifi_ssid", ssid_arg, (int)sizeof(ssid_arg) - 1) &&
+		    PE_parse_boot_arg_str("wifi_psk", psk_arg, (int)sizeof(psk_arg) - 1)) {
+			size_t sl = strlen(ssid_arg), pl = strlen(psk_arg);
+			if (sl >= 1 && sl <= *name_length && pl >= 8 && pl <= *passphrase_length) {
+				memcpy(name, ssid_arg, sl);
+				memcpy(passphrase, psk_arg, pl);
+				*name_length = (unsigned)sl;
+				*passphrase_length = (unsigned)pl;
+				printf("wifi: %u: which network to join: from boot args, a name of %zu bytes and a passphrase of %zu bytes\n",
+				    step, sl, pl);
+				return true;
+			}
+		}
 		printf("wifi: %u: which network to join: none was given (fw/network of the small image)\n", step);
 		return false;
 	}
@@ -5419,21 +5452,16 @@ join_given(uint64_t began)
 	static struct hakios_sta_join what;
 	struct hakios_sta_state *state;
 	unsigned name_length = sizeof(what.ssid), passphrase_length = sizeof(what.passphrase);
-	uint64_t size = 0;
 	uint32_t given = 1;
 	int error;
 
-	if (image_file("network", &size) == NULL) {
-		tell("wifi: no network to join was given (fw-wifi/network, see the README): the radio waits to be asked\n");
-		return;
-	}
 	if (PE_parse_boot_argn("wifi_file", &given, sizeof(given)) && given == 0) {
 		tell("wifi: the network of the file is not joined at the start (wifi_file=0): the radio waits to be asked\n");
 		return;
 	}
 	bzero(&what, sizeof(what));
 	if (!hakios_wifi_network(what.ssid, &name_length, what.passphrase, &passphrase_length)) {
-		tell("wifi: the network given in fw/network is not a name and a passphrase: nothing is joined\n");
+		tell("wifi: no usable network to join (fw/network or wifi_ssid/wifi_psk), the radio waits to be asked\n");
 		return;
 	}
 	what.ssid_length = (uint8_t)name_length;
@@ -5449,6 +5477,27 @@ join_given(uint64_t began)
 		PE_parse_boot_argn("wifi_sae", &sae, sizeof(sae));
 		what.security = sae ? HAKIOS_STA_WPA3_SAE : HAKIOS_STA_WPA2_PSK;
 		tell("wifi: joining %u bytes of name as %s\n", name_length, sae ? "WPA3 SAE" : "WPA2-PSK");
+	}
+	/*
+	 * wifi_join=1 has already joined this network inside the driver; asking for it again
+	 * leaves and reassociates while userland starts, and a second key install during that
+	 * churn failed. Just record it as the standing network when the station is already on it.
+	 */
+	{
+		struct hakios_sta_state *cur = kalloc_data(sizeof(*cur), Z_WAITOK);
+		bool already = false;
+		if (cur != NULL) {
+			hakios_sta_state(cur);
+			already = cur->phase == HAKIOS_STA_JOINED && cur->bss.ssid_length == what.ssid_length &&
+			    memcmp(cur->bss.ssid, what.ssid, what.ssid_length) == 0;
+			kfree_data(cur, sizeof(*cur));
+		}
+		if (already) {
+			hakios_sta_set_standing(&what);
+			tell("wifi: THE NETWORK OF THE FILE IS ALREADY JOINED, recorded as the standing network\n");
+			bzero(&what, sizeof(what));
+			return;
+		}
 	}
 	error = hakios_sta_ask_join_standing(&what);
 	bzero(&what, sizeof(what));
