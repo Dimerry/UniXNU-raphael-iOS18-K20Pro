@@ -1,0 +1,23 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -802,9 +802,17 @@
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	min_rt_quantum = (uint32_t)abstime;
+ 
+-	/* maximum rt computation (50 ms) */
++	/*
++	 * maximum rt computation (75 ms).  CoreAudio's AMCP
++	 * configure_thread_for_realtime asks for up to 1,200,000 ticks: its
++	 * 50 ms budget on Apple's 24 MHz timer.  raphael's arch timer is
++	 * 19.2 MHz, so max_rt_quantum for 50 ms is only 960,000 ticks and
++	 * thread_policy_set() fails with KERN_INVALID_ARGUMENT whenever the
++	 * HAL IO buffer grows to 4096 frames (period 1,638,400 ticks).
++	 * Allow enough room for that 50 ms @ 24 MHz request.
++	 */
+ 	clock_interval_to_absolutetime_interval(
+-		50, 1000 * NSEC_PER_USEC, &abstime);
++		75, 1000 * NSEC_PER_USEC, &abstime);
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	max_rt_quantum = (uint32_t)abstime;
+ 

@@ -460,3 +460,81 @@ Notes: omit `sweetfb_holdflush=1` (diagnostic only, causes CPU copy fallbacks). 
     used `sweettouch` taps on the on-screen keyboard instead.
 - Remaining known open: actual speaker sound (WCD9340/LPASS ADSP audio driver), FairPlay/AMS (full
   OneiOS FairPlayIOKit + SAPD Mescal port).
+
+## Addendum — 2026-12-26 evening: bt44–bt46 real speaker output works (HAL routing + host clock + RT quantum)
+
+- **VirtualAudio speaker routing root cause (user space).**
+  - `DeviceFactory_Aspen.cpp` selects `Device_Speaker_Aspen` vs `Device_Thunderbolt_Aspen` by
+    matching the HAL device **UID CFString** (read via `kAudioDevicePropertyDeviceUID`) against the
+    built-in class list (`Speaker`, `Receiver`, `Mic`, ...). With `SW_DEVICE_UID="SweetAudioSpeakerUID"`
+    our device fell through to the transport switch (`thun`) → `Device_Thunderbolt_Aspen`, which
+    creates `ptbo`/`ptbi`; D22 routing has no supported route for those (`RoutingManager.cpp:3654`).
+  - Fixed in `tools/raphael/audio/SweetAudio.c`: `SW_DEVICE_UID` is now `"Speaker"` (display/model
+    name remains `"Redmi K20 Pro Speaker"`; core export is unchanged). VirtualAudio then creates
+    `Device_Speaker_Aspen` with `pspk`/`pmbi` ports; route `pap -> pspk` (aggregate device +
+    `d32_speaker_general` DSP chain) activates successfully.
+  - `ProductIDOverride=24` at `/private/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist`
+    stays required because MobileGestalt reports iPhone10,3 (product ID 16 is unknown in
+    `RoutingSettingsFactory_Aspen`); repo copy: `tools/raphael/audio/com.apple.audio.virtualaudio.plist`.
+  - Original Apple-signed `VirtualAudio.plugin` restored to `/Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin`
+    (all earlier VirtualAudio binary hacks are obsolete). SweetAudio driver installed at
+    `/Library/Audio/Plug-Ins/HAL/SweetAudio.driver`; D22 tunings (`/Library/Audio/Tunings/D22`) are
+    absent, so `AUSpeakerProtectionV3` still warns about a missing plist/20 dB attenuation, but the
+    route and speaker output work.
+- **Kernel bt44/bt45 host clock ioctl.**
+  - bt44 added `SWEET_IOCTL_SET_HOST_CLOCK 0x80085301` in `bsd/dev/sweet_audio.c` (rewrites
+    CoreAudio's shared-cache 24 MHz host-clock constant to 19.2 MHz via `pmap_find_phys` + kernel
+    mapping) and `sys_work_interval.c` ops 6/7/8 no-op success.
+  - bt44 bug: XNU `ioctl()` had already copied the 8-byte IOC_IN argument into a kernel buffer; the
+    driver did `copyin(data, ...)` on that kernel pointer and returned `EFAULT` (`ioctl=-1 errno=14`).
+    bt45 changed it to read `*(uint64_t *)data` directly. Verified: plugin logs
+    `host clock: addr=... ioctl=0 ... before=24000000 after=19200000`; serial kernel log shows
+    `SWEET AUDIO: host clock 0x... 0x4176e36000000000 -> 0x41724f8000000000 (hz=19200000)`.
+- **bt46 RT max-quantum fix (fixes `AudioQueueStart -66681` after HAL IO buffer becomes 4096).**
+  - On bt44/bt45, once a client set the HAL IO buffer frame size to 4096 (happens right after boot
+    sound), `AudioQueueStart` returned `-66681` (`kAudioQueueErr_CannotStart`). CoreAudio logs:
+    `Thread_Utilities.cpp:90 Throwing Exception ... thread_policy_set failed ... Cycle Size: 1638400
+    Thread Parameters: 1638400 1200000 1638400 1`, then `HALS_IOThread.mm:313 ... Failed to change
+    thread to realtime priority`, then `AQMEIO.cpp:201 timed out after 3.000s`.
+  - Root cause: kernel `mach_timebase_info` is 625/12 (19.2 MHz), so 50 ms `max_rt_quantum` is only
+    960,000 ticks; AMCP requests computation=1,200,000 ticks (its 50 ms budget at 24 MHz), and
+    `thread_policy_set(THREAD_TIME_CONSTRAINT_POLICY)` returns `KERN_INVALID_ARGUMENT` (`tpstest`:
+    computation 1,200,000 -> error 4; 960,000 -> 0).
+  - Fixed in `osfmk/kern/sched_prim.c`: raise max rt computation 50 ms → 75 ms (1,440,000 ticks at
+    19.2 MHz; patch `0323`). bt44/45/46 patch series added in `xnu/patches-11215/`:
+    `0321-sweet-audio-host-clock.patch`, `0322-sweet-work-interval-audio-ops.patch`,
+    `0323-sweet-rt-max-quantum-audio.patch`.
+  - Artifacts: bt44 kernel `06db629b...9d40e3689`, `rec-ios18-bt44.img` `d113fcc...5ea2e95d0`;
+    bt45 kernel `d66c6d61...a813f763`, `rec-ios18-bt45.img` `09f429ae...df577c59`; bt46 kernel
+    `out/kernel.development.sweet.iosonly-bt46` (20,269,552 B, sha256
+    `0e0202b5f76741dea72b12bd7d59c873230570355653d2d562b39e6184b1de7e`) and
+    `out/rec-ios18-bt46.img` (67,108,864 B, sha256
+    `d8fd571e10d13ad46a414bbc81d7f2f14f798e05fff6d96c6779560a0aa8d752`, body id
+    `72c5e8e6266a0df7`, header name `IOSBT46`).
+- **Verified on bt46 (fresh boot, after flashing recovery via fastboot).**
+  - `routeinfo`: `active err=none sr=48000 outCh=2`, `OUT portType=Speaker name=扬声器 uid=Speaker`,
+    `outputs=1`; VirtualAudio creates `Device_Speaker_Aspen` ports `pspk`/`pspr`/`pstp` and activates
+    `pap -> pspk`.
+  - `sweetsound2` (AVAudioSession/AudioQueue) returns `AudioQueueStart st=0` both immediately after
+    boot and again after boot sound / 4096-frame IO buffer; HAL log shows `StartIO client=97`,
+    `WriteMix ... frames=1024/4096 write=4096`, `StopIO`; serial log shows
+    `SWEET AUDIO: stop frames=... starts=4 stops=4`.
+  - Real application: `/Applications/SweetAudioTest.app` (`sweetopen com.sweet.audiotest`) reports
+    `route=[扬声器(Speaker)] sr=48000 outCh=2 plays=... fails=0`; ran ~4.3 min of 1 kHz tone, plugin
+    `WriteMix #11998`, kernel `SWEET AUDIO: stop frames=12298431 zero=12000 starts=4 stops=4`, and
+    the user confirmed the real Redmi K20 Pro speaker clearly outputs the tone.
+- **State / cleanup notes.**
+  - Device is on bt46; SweetAudioTest was stopped; screen at home.
+  - Temporary CoreAudio debug logging preference moved aside:
+    `/Library/Preferences/Logging/Subsystems/com.apple.coreaudio.plist` →
+    `/private/var/tmp/com.apple.coreaudio.plist.debug.bak` (re-enable only for log debugging).
+  - `ProductIDOverride=24` is kept at `/private/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist`
+    (required; repo copy at `tools/raphael/audio/com.apple.audio.virtualaudio.plist`).
+  - System HAL plugins remain moved from `/System/Library/Audio/Plug-Ins/HAL` to
+    `/private/var/tmp/HAL.plugins.disabled` (only `BTAudioHALPlugin.driver` remains in the system dir);
+    not restored/re-verified yet. Original VirtualAudio backup is `/private/var/tmp/VirtualAudio.plugin.orig`.
+  - Known open issue: on each fresh boot audiomxd is killed once by the RunningBoard watchdog
+    (`RPCTimeout ... com.apple.coremedia.routediscoverer.xpc Opcode '.set' DiscoveryMode`, stackshots
+    `stacks+audiomxd-*.ips` in `/private/var/mobile/Library/CrashReporter`), then launchd restarts it
+    and audio works; root cause not yet fixed.
+- Remaining known open: FairPlay/AMS as before.

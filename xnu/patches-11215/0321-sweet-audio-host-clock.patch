@@ -1,0 +1,102 @@
+diff --git a/bsd/dev/sweet_audio.c b/bsd/dev/sweet_audio.c
+--- a/bsd/dev/sweet_audio.c
++++ b/bsd/dev/sweet_audio.c
+@@ -26,6 +26,10 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <libkern/libkern.h>
++#include <libkern/copyio.h>
++#include <vm/pmap.h>
++#include <kern/task.h>
+ #include <sys/conf.h>
+ #include <sys/proc.h>
+ #include <sys/uio.h>
+@@ -39,9 +43,16 @@
+ #include "sweet_board.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern vm_map_address_t phystokv(uint64_t pa);
+ /* Mach MIG declaration is not included by BSD's exported thread.h. */
+ extern kern_return_t thread_terminate(thread_t);
+ void sweet_audio_init(void);
++
++/* Userspace HAL sets CoreAudio's 24 MHz host-clock constant (a double in the
++ * dyld shared cache, on a read-only code page) to this board's 19.2 MHz timer
++ * frequency.  The ioctl argument is the user-space address of the constant. */
++#define SWEET_IOCTL_SET_HOST_CLOCK 0x80085301u
+ 
+ #define AU_TLMM_PA        0x03d00000u
+ /* TLMM registers are per-pin 0x1000-byte pages in the 3 MiB south tile:
+@@ -655,9 +666,67 @@
+ }
+ 
+ static int
+-sweet_audio_ioctl(__unused dev_t dev, __unused u_long cmd,
+-    __unused caddr_t data, __unused int flag, __unused struct proc *p)
+-{
++au_set_host_clock(uint64_t address)
++{
++	static const uint64_t kApple = 0x4176e36000000000ULL; /* 24000000.0 */
++	mach_timebase_info_data_t tb;
++	pmap_t pmap;
++	ppnum_t ppn;
++	uint64_t seen = 0, hz, bits;
++	vm_map_address_t kva;
++	volatile uint64_t *slot;
++	unsigned top;
++
++	/* Only the shared cache region, where CoreAudio's constant lives. */
++	if ((address & 7u) || address < 0x180000000ULL ||
++	    address >= 0x400000000ULL) {
++		return EINVAL;
++	}
++	if (copyin((user_addr_t)address, &seen, sizeof(seen)) != 0) {
++		return EFAULT;
++	}
++	clock_timebase_info(&tb);
++	if (!tb.numer || !tb.denom) {
++		return ENXIO;
++	}
++	hz = 1000000000ULL * tb.denom / tb.numer;
++	top = 63u - (unsigned)__builtin_clzll(hz);
++	bits = ((uint64_t)(1023u + top) << 52) |
++	    ((hz << (52u - top)) & ((1ULL << 52) - 1));
++	pmap = get_task_pmap(current_task());
++	ppn = pmap_find_phys(pmap, (addr64_t)(address & ~(uint64_t)PAGE_MASK));
++	if (!ppn) {
++		return ENOENT;
++	}
++	kva = phystokv((uint64_t)ptoa((vm_offset_t)ppn));
++	slot = (volatile uint64_t *)(kva + (address & (uint64_t)PAGE_MASK));
++	if (*slot != seen || (seen != kApple && seen != bits)) {
++		printf("SWEET AUDIO: host clock reject addr=%#llx kernel=%#llx "
++		    "user=%#llx hz=%llu\n", (unsigned long long)address,
++		    (unsigned long long)*slot, (unsigned long long)seen,
++		    (unsigned long long)hz);
++		return EPERM;
++	}
++	*slot = bits;
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("SWEET AUDIO: host clock %#llx %#llx -> %#llx (hz=%llu)\n",
++	    (unsigned long long)address, (unsigned long long)seen,
++	    (unsigned long long)bits, (unsigned long long)hz);
++	return 0;
++}
++
++static int
++sweet_audio_ioctl(__unused dev_t dev, u_long cmd, caddr_t data,
++    __unused int flag, __unused struct proc *p)
++{
++	if (cmd == SWEET_IOCTL_SET_HOST_CLOCK) {
++		/*
++		 * XNU's ioctl() has already copied this IOC_IN argument
++		 * (8 bytes) into a kernel buffer; `data' is a kernel pointer.
++		 */
++		uint64_t address = *(const uint64_t *)(const void *)data;
++		return au_set_host_clock(address);
++	}
+ 	return ENOTTY;
+ }
+ 

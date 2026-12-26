@@ -60,7 +60,13 @@ enum { kPlugIn = 1, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5, kIn
 #define SW_MAX_FRAMES    16384u
 #define SWEET_FACTORY_UUID "7E57A0D1-4A55-4C0D-9E5D-535745455441"
 
-#define SW_DEVICE_UID    "SweetAudioSpeakerUID"
+/*
+ * VirtualAudio DeviceFactory_Aspen selects the built-in speaker class
+ * (Device_Speaker_Aspen, ports pspk/pmbi) by matching the HAL device UID
+ * against "Speaker"; a Thunderbolt UID lands in Device_Thunderbolt_Aspen,
+ * whose ptbo/ptbi ports are rejected by D22 routing.
+ */
+#define SW_DEVICE_UID    "Speaker"
 #define SW_MODEL_UID     "SweetAudioSpeakerModel"
 
 typedef struct SweetAudioDriver {
@@ -190,13 +196,17 @@ sw_patch_host_clock(void)
 	if (gDriver.fd < 0) {
 		gDriver.fd = open("/dev/sweet_audio", O_WRONLY);
 	}
-	int r = -1;
+	int r = -1, e = 0;
 	if (gDriver.fd >= 0) {
+		errno = 0;
 		r = ioctl(gDriver.fd, SWEET_IOCTL_SET_HOST_CLOCK, &address);
+		if (r < 0) e = errno;
+	} else {
+		e = errno;
 	}
 	Float64 after = ((Float64 (*)(void))sym)();
-	sw_log("host clock: addr=%#llx ioctl=%d before=%.0f after=%.0f",
-	    (unsigned long long)address, r, before, after);
+	sw_log("host clock: addr=%#llx ioctl=%d errno=%d before=%.0f after=%.0f",
+	    (unsigned long long)address, r, e, before, after);
 }
 
 /* ------------------------------------------------------------------ */
