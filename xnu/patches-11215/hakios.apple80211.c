@@ -165,7 +165,7 @@ struct apple80211_scan_result {
 	uint8_t elements[1024];
 };
 
-/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
+/* ASSOCIATE (20) as iOS 16.5 has it: 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
 struct apple80211_assoc {
 	uint32_t version;
 	uint16_t mode, auth_lower, auth_upper, unused_0;
@@ -176,6 +176,24 @@ struct apple80211_assoc {
 	uint16_t key_flags, key_index;
 	uint8_t key[64];
 	uint8_t rest[0x250 - 0x88];
+};
+
+/*
+ * ASSOCIATE (20) as iOS 18 sends it: 900 bytes.  The four fields before the name grew from
+ * 16-bit to 32-bit (auth_lower and auth_upper include the newer auth types), moving everything
+ * after the version by four bytes.  Only the part through the key is used here; the 900-byte
+ * request has many more fields after it (private MAC, BSS blacklist, RSN IEs, ...).
+ */
+struct apple80211_assoc_ios18 {
+	uint32_t version;
+	uint16_t mode, unused_0;
+	uint32_t auth_lower, auth_upper;
+	uint32_t ssid_length;
+	uint8_t ssid[32];
+	uint8_t bssid[6], unused_1[2];
+	uint32_t key_version, key_length, key_cipher;
+	uint16_t key_flags, key_index;
+	uint8_t key[64];
 };
 
 #define CIPHER_PMK              6
@@ -195,6 +213,10 @@ struct apple80211_link_changed {
 
 _Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
     "the association request as iOS 16.5 has it");
+_Static_assert(sizeof(struct apple80211_assoc_ios18) == 0x8c && offsetof(struct apple80211_assoc_ios18, ssid) == 0x14 &&
+    offsetof(struct apple80211_assoc_ios18, bssid) == 0x34 && offsetof(struct apple80211_assoc_ios18, key_length) == 0x40 &&
+    offsetof(struct apple80211_assoc_ios18, key_cipher) == 0x44 && offsetof(struct apple80211_assoc_ios18, key) == 0x4c,
+    "the association request as iOS 18 has it");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as iOS 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
@@ -228,7 +250,7 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
-static uint16_t auth_lower, auth_upper;
+static uint32_t saved_auth_lower, saved_auth_upper;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -407,8 +429,8 @@ get(struct apple80211req *request)
 		struct { uint32_t version, lower, upper, extended; } answer = { .version = 1 };
 
 		lck_mtx_lock(&apple80211_lock);
-		answer.lower = auth_lower;
-		answer.upper = auth_upper;
+		answer.lower = saved_auth_lower;
+		answer.upper = saved_auth_upper;
 		lck_mtx_unlock(&apple80211_lock);
 		return give(request, &answer, sizeof(answer));
 	}
@@ -505,17 +527,32 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	unsigned unknown = 0;
 	int error;
 
-	if (request->req_len != sizeof(*asked)) {
+	if (request->req_len < sizeof(*asked)) {
 		return EINVAL;
 	}
 	if (!hakios_sta_present()) {
 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
+	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
+	if (asked == NULL || what == NULL) {
+		error = ENOMEM;
 		goto out;
+	}
+	if (request->req_len == sizeof(*asked)) {
+		if ((error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
+			goto out;
+		}
+	} else {
+		/* iOS 18 sends a larger SCAN_REQ (5528 bytes, not the 5456 byte layout of IOC 16.5).
+		 * The fields used before the channel array are the same; scan every channel and let
+		 * the framework pick from the full result list. */
+		if ((error = copyin(request->req_data, asked, 72)) != 0) {
+			error = 0;
+		}
+		asked->channel_count = 0;
+		asked->name_count = 0;
+		snprintf(said, said_size, " (iOS 18 scan of %u bytes, starting all-channel)", request->req_len);
 	}
 	if (asked->ssid_length <= sizeof(what->ssid)) {
 		what->ssid_length = (uint8_t)asked->ssid_length;
@@ -562,17 +599,31 @@ set_scan_multiple(const struct apple80211req *request, char *said, size_t said_s
 	unsigned unknown = 0;
 	int error;
 
-	if (request->req_len != sizeof(*asked)) {
+	if (request->req_len < sizeof(*asked)) {
 		return EINVAL;
 	}
 	if (!hakios_sta_present()) {
 		return EBUSY;
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
+	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
+	if (asked == NULL || what == NULL) {
+		error = ENOMEM;
 		goto out;
+	}
+	if (request->req_len == sizeof(*asked)) {
+		if ((error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
+			goto out;
+		}
+	} else {
+		/* iOS 18's larger multiple-scan request: same strategy as set_scan, scan all channels. */
+		if ((error = copyin(request->req_data, asked, sizeof(*asked) < 72 ? sizeof(*asked) : 72)) != 0) {
+			error = 0;
+		}
+		asked->ssid_count = 0;
+		asked->bssid_count = 0;
+		asked->channel_count = 0;
+		snprintf(said, said_size, " (iOS 18 multiple scan of %u bytes, starting all-channel)", request->req_len);
 	}
 	if (asked->ssid_count > sizeof(asked->ssids) / sizeof(asked->ssids[0]) ||
 	    asked->bssid_count > sizeof(asked->bssids) / sizeof(asked->bssids[0]) || asked->channel_count >
@@ -629,42 +680,41 @@ out:
 }
 
 static int
-set_join(const struct apple80211req *request, char *said, size_t said_size)
+join_layout(const struct apple80211req *request __unused, char *said, size_t said_size, const char *layout,
+    uint32_t mode, uint32_t auth_lower, uint32_t auth_upper, uint32_t ssid_length, const uint8_t *ssid, const uint8_t *bssid,
+    uint32_t key_version, uint32_t key_length, uint32_t key_cipher, const uint8_t *key)
 {
-	struct apple80211_assoc *asked;
 	struct hakios_sta_join *what;
 	int error;
 
-	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
-		return EINVAL;
-	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
-		goto out;
+	if (what == NULL) {
+		return ENOMEM;
 	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
-	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
-	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
-	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
+	snprintf(said, said_size, " (%s join: mode %u, a name of %u bytes, %s access point, auth %#x/%#x, key version %u: "
+	    "%u bytes of kind %u)", layout, mode, ssid_length, bssid[0] | bssid[1] | bssid[2] | bssid[3] | bssid[4] | bssid[5] ?
+	    "a given" : "any", auth_lower, auth_upper, key_version, key_length, key_cipher);
+	if (ssid_length == 0 || ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
 	}
-	what->ssid_length = (uint8_t)asked->ssid_length;
-	memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
-	if (asked->key_length == 0) {
+	what->ssid_length = (uint8_t)ssid_length;
+	memcpy(what->ssid, ssid, ssid_length);
+	memcpy(what->bssid, bssid, sizeof(what->bssid));
+	if (key_length == 0) {
 		what->security = HAKIOS_STA_OPEN;
-	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
-		what->security = asked->auth_upper & AUTH_WPA3_SAE ? HAKIOS_STA_WPA3_SAE : HAKIOS_STA_WPA2_PSK;
-		what->passphrase_length = (uint8_t)asked->key_length;
-		memcpy(what->passphrase, asked->key, asked->key_length);
-	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
-		if (asked->auth_upper & AUTH_WPA3_SAE) { error = EINVAL; goto out; }
+	} else if (key_cipher == CIPHER_PASSPHRASE && key_length >= 8 && key_length <= 63) {
+		what->security = auth_upper & AUTH_WPA3_SAE ? HAKIOS_STA_WPA3_SAE : HAKIOS_STA_WPA2_PSK;
+		what->passphrase_length = (uint8_t)key_length;
+		memcpy(what->passphrase, key, key_length);
+	} else if (key_cipher == CIPHER_PMK && key_length == sizeof(what->pmk)) {
+		if (auth_upper & AUTH_WPA3_SAE) {
+			error = EINVAL;
+			goto out;
+		}
 		what->security = HAKIOS_STA_WPA2_PSK;
-		memcpy(what->pmk, asked->key, sizeof(what->pmk));
+		memcpy(what->pmk, key, sizeof(what->pmk));
 	} else {
 		error = EINVAL;
 		goto out;
@@ -675,20 +725,53 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	error = hakios_sta_ask_join(what);
 	if (error == 0) {
 		lck_mtx_lock(&apple80211_lock);
-		auth_lower = asked->auth_lower;
-		auth_upper = asked->auth_upper;
+		saved_auth_lower = auth_lower;
+		saved_auth_upper = auth_upper;
 		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
-	if (asked != NULL) {
+	memset_s(what, sizeof(*what), 0, sizeof(*what));
+	kfree_data(what, sizeof(*what));
+	return error;
+}
+
+static int
+set_join(const struct apple80211req *request, char *said, size_t said_size)
+{
+	struct apple80211_assoc *asked;
+	int error;
+
+	if (request->req_len == sizeof(struct apple80211_assoc)) {
+		asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+		if (asked == NULL) {
+			return ENOMEM;
+		}
+		error = copyin(request->req_data, asked, sizeof(*asked));
+		if (error == 0) {
+			error = join_layout(request, said, said_size, "iOS 16", asked->mode, asked->auth_lower, asked->auth_upper,
+			    asked->ssid_length, asked->ssid, asked->bssid, asked->key_version, asked->key_length, asked->key_cipher, asked->key);
+		}
 		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
 		kfree_data(asked, sizeof(*asked));
+		return error;
 	}
-	if (what != NULL) {
-		memset_s(what, sizeof(*what), 0, sizeof(*what));
-		kfree_data(what, sizeof(*what));
+	if (request->req_len >= sizeof(struct apple80211_assoc_ios18)) {
+		struct apple80211_assoc_ios18 *ios18;
+
+		ios18 = kalloc_data(sizeof(*ios18), Z_WAITOK | Z_ZERO);
+		if (ios18 == NULL) {
+			return ENOMEM;
+		}
+		error = copyin(request->req_data, ios18, sizeof(*ios18));
+		if (error == 0) {
+			error = join_layout(request, said, said_size, "iOS 18", ios18->mode, ios18->auth_lower, ios18->auth_upper,
+			    ios18->ssid_length, ios18->ssid, ios18->bssid, ios18->key_version, ios18->key_length, ios18->key_cipher, ios18->key);
+		}
+		memset_s(ios18, sizeof(*ios18), 0, sizeof(*ios18));
+		kfree_data(ios18, sizeof(*ios18));
+		return error;
 	}
-	return error;
+	return EINVAL;
 }
 
 static int
@@ -707,8 +790,8 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 			return request->req_len < sizeof(asked) ? EINVAL : error;
 		}
 		lck_mtx_lock(&apple80211_lock);
-		auth_lower = (uint16_t)asked.lower;
-		auth_upper = (uint16_t)asked.upper;
+		saved_auth_lower = asked.lower;
+		saved_auth_upper = asked.upper;
 		lck_mtx_unlock(&apple80211_lock);
 		snprintf(said, said_size, " (authentication %#x/%#x)", asked.lower, asked.upper);
 		return 0;
@@ -759,18 +842,23 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 {
 	static unsigned said;
 
-	if (event == HAKIOS_STA_POWER && status == 1) {
+	if ((event == HAKIOS_STA_POWER && status == 1) || event == HAKIOS_STA_DRIVER) {
 		struct apple80211_driver_available_data available = { .event = EVENT_DRIVER_AVAILABLE, .available = 1 };
 		post(EVENT_DRIVER_AVAILABLE, &available, sizeof(available));
 	}
-	if (said < 200) {
-		said++;
+	if (event != HAKIOS_STA_SCAN_DONE || said < 30) {
+		if (said < 30) {
+			said++;
+		}
 		printf("apple80211: the station says: %s, %d\n", event == HAKIOS_STA_POWER ? "power" : event == HAKIOS_STA_SCAN_DONE ?
-		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);
+		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : event == HAKIOS_STA_LINK ? "the link" :
+		    "the driver is here", status);
 	}
 	switch (event) {
 	case HAKIOS_STA_POWER:
 		post(EVENT_POWER_CHANGED, NULL, 0);
+		break;
+	case HAKIOS_STA_DRIVER:
 		break;
 	case HAKIOS_STA_SCAN_DONE:
 		lck_mtx_lock(&apple80211_lock);
@@ -869,9 +957,11 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
+	/* (a request that is repeated for ever is said a few hundred times; changes of state are always said) */
+	if (said < 1200) {
 		said++;
+	}
+	if (said <= 1200 || (is_set && request->req_type != 10 && request->req_type != 86)) {
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
 		    EOPNOTSUPP ? "REFUSED\n" : "");

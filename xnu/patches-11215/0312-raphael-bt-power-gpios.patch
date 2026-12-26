@@ -1,0 +1,156 @@
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -355,6 +355,7 @@
+ 	{ "ldoa5", 800, 800 }, { "ldoa7", 1800, 1800 }, { "ldoa17", 1304, 1304 },
+ 	{ "ldoa23", 3300, 3312 }, { "ldoa25", 3300, 3312 },
+ 	{ "ldoc2", 1304, 1304 },      /* raphael BT/WLAN PA rail (PM8150L L2) */
++	{ "ldoc11", 3104, 3312 },     /* raphael BT LDO rail (PM8150L L11, vendor DT 3312 mV) */
+ };
+ 
+ /* Read-only: RSC geometry check, cmd-db lookup, no TCS access. */
+--- a/bsd/dev/beryllium_wlan.c
++++ b/bsd/dev/beryllium_wlan.c
+@@ -44,12 +44,14 @@
+ #include <kern/sched_prim.h>
+ #include <kern/locks.h>
+ #include <machine/machine_routines.h>
++#include <vm/memory_types.h>
+ #include <machine/atomic.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include "sweet_board.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_ufs_read_part(const char *name, uint64_t off, void *dst, uint64_t len);
+ extern int sweet_ufs_part_size(const char *name, uint8_t *lun, uint64_t *bytes);
+@@ -410,6 +412,7 @@
+ #define WL_GCC_PA       0x00100000u     /* gcc: reg 0x100000 */
+ #define WL_GCC_SIZE     0x00090000u     /* up to 0x18a154 (mss axi) */
+ #define WL_TLMM_E_PA    (wl.tlmm_pa)    /* beryllium 0x03500000 (EAST), raphael 0x03500000 (EAST tile holds gpio43-46) */
++#define WL_TLMM_N_PA    0x039ac000u     /* SM8150 NORTH tile + 172*0x1000: gpio172-174 base (io_submap is only 8 MiB) */
+ #define WL_SE6_PA       (wl.se_pa)      /* beryllium UART6 0x00898000, raphael UART13 0x00c8c000 */
+ #define WL_SMMU_PA      0x15000000u     /* apps_smmu */
+ #define WL_SMEM_PA      0x86000000u     /* smem reserved-memory */
+@@ -551,13 +554,13 @@
+ static const struct wl_rail beryllium_bt_rails[] = {
+ 	{ "ldoa7", 1800 }, { "ldoa17", 1304 }, { "ldoa25", 3300 },
+ };
+-/* raphael live DT /bt-wcn3990: vdd core ldoa7 1.8V, vdd pa ldoc2 1.304V */
++/* raphael vendor DT /bt_wcn3990: vdd core ldoa7 1.8V, vdd pa ldoc2 1.304V, vdd ldo ldoc11 3.312V */
+ static const struct wl_rail raphael_bt_rails[] = {
+-	{ "ldoa7", 1800 }, { "ldoc2", 1304 },
++	{ "ldoa7", 1800 }, { "ldoc2", 1304 }, { "ldoc11", 3312 },
+ };
+ 
+ static struct {
+-	vm_offset_t gcc, tlmm, se, smmu, smem, mutex, wrap;
++	vm_offset_t gcc, tlmm, tlmm_n, se, smmu, smem, mutex, wrap;
+ 	vm_offset_t tlmm_pa, se_pa, qup_pa;
+ 	uint32_t gcc_vote, vote_m, vote_s, vote_se, cbcr_m, cbcr_s, cbcr_se, rcg_se, pll_frac;
+ 	unsigned qup_func;
+@@ -626,31 +629,79 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/*
++ * The ordinary ml_io_map() mappings live in io_submap, only 8 MiB for the whole kernel; WiFi already
++ * fills much of it, and adding the BT/UART ranges there made an unrelated 1 MiB mapping fail with
++ * KERN_NO_SPACE (kmem_alloc NOFAIL panic). Map our registers from kernel_map instead, as the WiFi
++ * stack does for its big windows.
++ */
+ static bool
+ wl_map(void)
+ {
+ 	if (!wl.gcc) {
+-		wl.gcc = ml_io_map(WL_GCC_PA, WL_GCC_SIZE);
++		wl.gcc = ml_io_map_unmappable(WL_GCC_PA, WL_GCC_SIZE, VM_WIMG_IO);
+ 	}
+ 	if (!wl.tlmm) {
+-		wl.tlmm = ml_io_map(WL_TLMM_E_PA, 0x50000);
++		wl.tlmm = ml_io_map_unmappable(WL_TLMM_E_PA, 0x50000, VM_WIMG_IO);
+ 	}
++	if (!wl.tlmm_n && wl.raphael) {
++		wl.tlmm_n = ml_io_map_unmappable(WL_TLMM_N_PA, 0x3000, VM_WIMG_IO);
++	}
+ 	if (!wl.se) {
+-		wl.se = ml_io_map(WL_SE6_PA, 0x4000);
++		wl.se = ml_io_map_unmappable(WL_SE6_PA, 0x4000, VM_WIMG_IO);
+ 	}
+ 	if (!wl.smmu) {
+-		wl.smmu = ml_io_map(WL_SMMU_PA, 0x1000 + 0x1000);   /* global space: SMR 0x800, S2CR 0xc00 */
++		wl.smmu = ml_io_map_unmappable(WL_SMMU_PA, 0x1000 + 0x1000, VM_WIMG_IO);   /* global space: SMR 0x800, S2CR 0xc00 */
+ 	}
+ 	if (!wl.smem) {
+-		wl.smem = ml_io_map(WL_SMEM_PA, WL_SMEM_SIZE);
++		wl.smem = ml_io_map_unmappable(WL_SMEM_PA, WL_SMEM_SIZE, VM_WIMG_IO);
+ 	}
+ 	if (!wl.mutex) {
+-		wl.mutex = ml_io_map(WL_MUTEX_PA, 0x4000);
++		wl.mutex = ml_io_map_unmappable(WL_MUTEX_PA, 0x4000, VM_WIMG_IO);
+ 	}
+ 	if (!wl.wrap) {
+-		wl.wrap = ml_io_map(WL_QUP0_PA, 0x1000);        /* optional: version only */
++		wl.wrap = ml_io_map_unmappable(WL_QUP0_PA, 0x1000, VM_WIMG_IO);        /* optional: version only */
+ 	}
+-	return wl.gcc && wl.tlmm && wl.se && wl.smmu && wl.smem && wl.mutex;
++	return wl.gcc && wl.tlmm && wl.se && wl.smmu && wl.smem && wl.mutex &&
++	    (!wl.raphael || wl.tlmm_n);
++}
++
++/*
++ * raphael's BT enable and the WCN3990 load-switch enables live in the TLMM NORTH tile (gpio172-174):
++ * bt_en_active is gpio output, pull-down; conn_power_1p8_active / conn_power_pa_active are gpio output,
++ * pull-up. The vendor hci_qca board code drives them high before talking to the controller.
++ */
++static void
++wl_bt_gpios(bool high)
++{
++	static const struct { unsigned pin; uint32_t pull; const char *name; } gp[] = {
++		{ 172, 1, "bt_en" }, { 173, 3, "conn_power_1p8" }, { 174, 3, "conn_power_pa" },
++	};
++
++	if (!wl.tlmm_n) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(gp) / sizeof(gp[0]); i++) {
++		uint32_t off = (gp[i].pin - 172u) * 0x1000u;
++		uint32_t cfg = wl_rd(wl.tlmm_n, off), io = wl_rd(wl.tlmm_n, off + 4);
++		if (i == 0 || !high) {
++			printf("SWEET WLAN: TLMM north gpio%u (%s): was ctl=%#x func=%u pull=%u drv=%u oe=%u out=%u in=%u\n",
++			    gp[i].pin, gp[i].name, cfg, (cfg >> 2) & 0xf, cfg & 3, (cfg >> 6) & 7,
++			    (cfg >> 9) & 1, (io >> 1) & 1, io & 1);
++		}
++		/* set the output latch before enabling the output driver */
++		io = (io & ~2u) | (high ? 2u : 0u);
++		wl_wr(wl.tlmm_n, off + 4, io);
++		cfg = (cfg & ~0x3ffu) | gp[i].pull | (0u << 2) | (0u << 6) | 0x200u;
++		wl_wr(wl.tlmm_n, off, cfg);
++	}
++	for (unsigned i = 0; i < sizeof(gp) / sizeof(gp[0]); i++) {
++		uint32_t off = (gp[i].pin - 172u) * 0x1000u;
++		uint32_t cfg = wl_rd(wl.tlmm_n, off), io = wl_rd(wl.tlmm_n, off + 4);
++		printf("SWEET WLAN: TLMM north gpio%u (%s): now ctl=%#x func=%u pull=%u drv=%u oe=%u out=%u in=%u\n",
++		    gp[i].pin, gp[i].name, cfg, (cfg >> 2) & 0xf, cfg & 3, (cfg >> 6) & 7,
++		    (cfg >> 9) & 1, (io >> 1) & 1, io & 1);
++	}
+ }
+ 
+ /* ---------------------------------------------------------------- probe */
+@@ -2771,7 +2822,14 @@
+ 		}
+ 		wl_sleep(2);
+ 	}
+-	wl_sleep(10);
++	if (wl.raphael) {
++		wl_bt_gpios(false);
++		wl_sleep(5);
++		wl_bt_gpios(true);
++		wl_sleep(10);
++	} else {
++		wl_sleep(10);
++	}
+ 	/* qca_regulator_init(): 2400 baud power-off pulse, then 115200 baud power-on pulse */
+ 	if (!wl_baud(2400)) {
+ 		goto out_restore;

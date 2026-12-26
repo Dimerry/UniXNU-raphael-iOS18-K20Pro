@@ -1,0 +1,31 @@
+--- a/bsd/dev/beryllium_bt_hci.c
++++ b/bsd/dev/beryllium_bt_hci.c
+@@ -290,6 +290,28 @@
+ 		return false;
+ 	}
+ 	op = cmd[1] | (cmd[2] << 8);
++	/*
++	 * LE Read Periodic Advertiser List Size (0x204a): WCN3998 answers 0x0003, but after that
++	 * the controller rejects LE Set Scan Parameters / Enable and LE Read Advertising Channel
++	 * Tx Power with Command Disallowed (0x0c) until the next reset. Apple's bluetoothd sends
++	 * it during init before starting its first scan; answer it here with the size the
++	 * controller reported and never let it reach the controller.
++	 */
++	if (op == 0x204a) {
++		ev[0] = 4;
++		ev[1] = 0x0e;           /* Command Complete */
++		ev[2] = 5;
++		ev[3] = 1;              /* Num_HCI_Command_Packets */
++		ev[4] = cmd[1];
++		ev[5] = cmd[2];
++		ev[6] = 0;              /* success */
++		ev[7] = 3;              /* periodic advertiser list size */
++		bt.compat_local++;
++		printf("SWEET BT: compat: opcode 0x204a (LE Read Periodic Advertiser List Size) answered by the kernel "
++		    "with 3 (not sent: WCN3998 would reject scans after it) (%u so far)\n", bt.compat_local);
++		bt_hci_rx_packet(ev, 8);
++		return true;
++	}
+ 	for (i = 0; i < sizeof(bt_local_cmds) / sizeof(bt_local_cmds[0]); i++) {
+ 		if (bt_local_cmds[i].op == op) {
+ 			break;

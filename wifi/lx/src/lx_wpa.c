@@ -94,9 +94,10 @@ sha1_end(struct sha1 *s, uint8_t digest[20])
 	uint64_t bits = s->length * 8;
 	uint8_t tail[8];
 
+	static const uint8_t zero = 0;
 	sha1_more(s, (const uint8_t *)"\x80", 1);
 	while (s->length % 64 != 56) {
-		sha1_more(s, (const uint8_t *)"", 1);
+		sha1_more(s, &zero, 1);
 	}
 	for (unsigned i = 0; i < 8; i++) {
 		tail[i] = (uint8_t)(bits >> (56 - 8 * i));

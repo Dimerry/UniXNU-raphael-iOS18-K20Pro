@@ -1,0 +1,957 @@
+diff --git a/bsd/dev/sweet_audio.c b/bsd/dev/sweet_audio.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/sweet_audio.c
+@@ -0,0 +1,922 @@
++/*
++ * SWEET raphael speaker audio: TFA9874 on QUAT MI2S, no ADSP.
++ *
++ * The Redmi K20 Pro (raphael, SM8150) drives its loudspeaker through an
++ * NXP TFA9874 class-D amplifier at I2C address 0x34 on QUP1 SE1
++ * (i2c@884000, pins GPIO114/115), reset on TLMM GPIO59.  Audio data enters
++ * the amplifier on quaternary MI2S SD0: GPIO137 = BCK, 138 = WS, 139 = DIN.
++ *
++ * The vendor/mainline "probus" (no CoolFlux DSP) setup only needs the fixed
++ * register sequence from mainline tfa9874.c (GengWei1997 raphael-v7.4.0).
++ * The amplifier is probed and initialised once at boot via bit-banged I2C
++ * (open-drain on GPIO114/115, same technique as sweet_touch.c).
++ *
++ * Playback: /dev/sweet_audio accepts interleaved stereo signed 16-bit
++ * little-endian PCM at 48 kHz (4 bytes per frame) from the user-space
++ * AudioServerPlugIn HAL driver.  A kernel thread drains the ring and
++ * generates standard I2S on GPIO137/138/139 by software, paced from the
++ * 19.2 MHz arch counter (32 BCLK/frame, two 16-bit slots, MSB one BCLK
++ * after WS changes, data changed on falling BCLK).  While a stream is
++ * active TFA9874 is powered up (PWDN cleared, MANSCONF set, AMPE set);
++ * after 250 ms of underrun the clock is stopped and the amp is powered
++ * down again.  A 10 ms zero preamble gives the amp PLL time to lock before
++ * the first queued sample is played.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include "sweet_board.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++/* Mach MIG declaration is not included by BSD's exported thread.h. */
++extern kern_return_t thread_terminate(thread_t);
++void sweet_audio_init(void);
++
++#define AU_TLMM_PA        0x03d00000u
++/* TLMM registers are per-pin 0x1000-byte pages in the 3 MiB south tile:
++ * GPIO59 (reset) @0x3b000, GPIO114/115 (I2C1) @0x72000, and GPIO137..141
++ * (quat MI2S) @0x89000..0x8d000.  Do NOT map the whole tile: ml_io_map()
++ * allocates from the 8 MiB io_submap, and a 3 MiB TLMM mapping starved a
++ * later 1 MiB driver mapping (kmem_alloc KERN_NO_SPACE panic).  Map only
++ * these 8 pages (32 KiB). */
++#define AU_TLMM_PAGE      0x1000u
++#define AU_REG_CFG        0x000u
++#define AU_REG_IO         0x004u
++
++#define AU_PIN_RST        59u
++#define AU_PIN_SDA        114u
++#define AU_PIN_SCL        115u
++#define AU_PIN_BCK        137u
++#define AU_PIN_WS         138u
++#define AU_PIN_DIN        139u
++#define AU_PIN_SD1        140u
++#define AU_PIN_IRQ        141u
++
++#define AU_TFA_ADDR       0x34u
++#define AU_TFA_REV        0x03u
++#define AU_TFA_STATUS     0x00u
++#define AU_TFA_MANSCONF   0x01u
++#define AU_TFA_AUDIO_CTR  0x02u
++
++/* mainline tfa9874.c register masks/values (16-bit registers) */
++#define TFA_STATUS_PWDN   (1u << 0)
++#define TFA_STATUS_AMPE   (1u << 3)
++#define TFA_MANSCONF_BIT  (1u << 2)
++#define TFA_AUDFS_MASK    0x000fu
++
++static vm_offset_t au_rst_page, au_i2c_page, au_i2s_page;
++static volatile uint32_t *au_bck, *au_ws, *au_din;
++static uint32_t au_last_ws = ~0u, au_last_din = ~0u;
++static int au_i2c_le;          /* 0 = TFA 16-bit registers big-endian */
++static int au_sleep_chan;
++static uint64_t au_half_x256;  /* half BCK period in 1/256 mach tick */
++
++static void
++au_wait(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&au_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static vm_offset_t
++au_page_for_pin(unsigned pin)
++{
++	if (pin == AU_PIN_RST) {
++		return au_rst_page;
++	}
++	if (pin == AU_PIN_SDA || pin == AU_PIN_SCL) {
++		return au_i2c_page + (pin - AU_PIN_SDA) * AU_TLMM_PAGE;
++	}
++	if (pin >= AU_PIN_BCK && pin <= AU_PIN_IRQ) {
++		return au_i2s_page + (pin - AU_PIN_BCK) * AU_TLMM_PAGE;
++	}
++	return 0;
++}
++
++static inline uint32_t
++au_pin_rd(unsigned pin, uint32_t off)
++{
++	vm_offset_t base = au_page_for_pin(pin);
++	return base ? *(volatile uint32_t *)(base + off) : 0;
++}
++
++static inline void
++au_pin_wr(unsigned pin, uint32_t off, uint32_t val)
++{
++	vm_offset_t base = au_page_for_pin(pin);
++	if (base) {
++		*(volatile uint32_t *)(base + off) = val;
++	}
++}
++
++static void
++au_pin(unsigned pin, unsigned mux, unsigned pull, unsigned drive,
++    bool out, bool high)
++{
++	uint32_t cfg = au_pin_rd(pin, AU_REG_CFG);
++
++	if (out) {
++		/* Set the desired latch before enabling output. */
++		au_pin_wr(pin, AU_REG_IO,
++		    (au_pin_rd(pin, AU_REG_IO) & ~2u) | (high ? 2u : 0u));
++	}
++	cfg &= ~0x3ffu;
++	cfg |= (mux << 2) | pull | (drive << 6) | (out ? 0x200u : 0u);
++	au_pin_wr(pin, AU_REG_CFG, cfg);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static inline uint32_t
++au_gpio_in(unsigned pin)
++{
++	return au_pin_rd(pin, AU_REG_IO) & 1u;
++}
++
++/* ------------------------------------------------------------------ */
++/* Bit-banged I2C on GPIO114 (SDA) / GPIO115 (SCL), ~100 kHz.          */
++
++static void
++au_i2c_line(unsigned pin, bool high)
++{
++	if (high) {
++		/* release: input, board pull-up raises the line */
++		au_pin_wr(pin, AU_REG_CFG,
++		    au_pin_rd(pin, AU_REG_CFG) & ~0x200u);
++	} else {
++		au_pin_wr(pin, AU_REG_IO,
++		    au_pin_rd(pin, AU_REG_IO) & ~2u);
++		au_pin_wr(pin, AU_REG_CFG,
++		    au_pin_rd(pin, AU_REG_CFG) | 0x200u);
++	}
++}
++
++static bool
++au_i2c_scl_high(void)
++{
++	au_i2c_line(AU_PIN_SCL, true);
++	for (unsigned i = 0; i < 200; ++i) {
++		if (au_gpio_in(AU_PIN_SCL)) {
++			delay(5);
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++static bool
++au_i2c_start(void)
++{
++	au_i2c_line(AU_PIN_SDA, true);
++	if (!au_i2c_scl_high()) {
++		return false;
++	}
++	au_i2c_line(AU_PIN_SDA, false);
++	delay(5);
++	au_i2c_line(AU_PIN_SCL, false);
++	delay(5);
++	return true;
++}
++
++static void
++au_i2c_stop(void)
++{
++	au_i2c_line(AU_PIN_SDA, false);
++	delay(5);
++	(void)au_i2c_scl_high();
++	au_i2c_line(AU_PIN_SDA, true);
++	delay(5);
++}
++
++static int
++au_i2c_write_byte(uint8_t v)
++{
++	for (int b = 7; b >= 0; --b) {
++		au_i2c_line(AU_PIN_SDA, (v >> b) & 1u);
++		delay(5);
++		if (!au_i2c_scl_high()) {
++			return ETIMEDOUT;
++		}
++		au_i2c_line(AU_PIN_SCL, false);
++	}
++	au_i2c_line(AU_PIN_SDA, true);
++	delay(5);
++	if (!au_i2c_scl_high()) {
++		return ETIMEDOUT;
++	}
++	bool nack = au_gpio_in(AU_PIN_SDA);
++	au_i2c_line(AU_PIN_SCL, false);
++	delay(5);
++	return nack ? ENXIO : 0;
++}
++
++static int
++au_i2c_read_byte(uint8_t *v, bool ack)
++{
++	uint8_t x = 0;
++	au_i2c_line(AU_PIN_SDA, true);
++	for (int b = 7; b >= 0; --b) {
++		delay(5);
++		if (!au_i2c_scl_high()) {
++			return ETIMEDOUT;
++		}
++		x |= (uint8_t)(au_gpio_in(AU_PIN_SDA) << b);
++		au_i2c_line(AU_PIN_SCL, false);
++	}
++	au_i2c_line(AU_PIN_SDA, !ack);
++	delay(5);
++	if (!au_i2c_scl_high()) {
++		return ETIMEDOUT;
++	}
++	au_i2c_line(AU_PIN_SCL, false);
++	au_i2c_line(AU_PIN_SDA, true);
++	*v = x;
++	return 0;
++}
++
++static int
++au_i2c_read_raw(uint8_t reg, uint8_t *buf, unsigned len)
++{
++	int err = au_i2c_start() ? 0 : ETIMEDOUT;
++	if (!err) {
++		err = au_i2c_write_byte((uint8_t)(AU_TFA_ADDR << 1));
++	}
++	if (!err) {
++		err = au_i2c_write_byte(reg);
++	}
++	if (!err) {
++		err = au_i2c_start() ? 0 : ETIMEDOUT;   /* repeated START */
++	}
++	if (!err) {
++		err = au_i2c_write_byte((uint8_t)((AU_TFA_ADDR << 1) | 1u));
++	}
++	for (unsigned i = 0; !err && i < len; ++i) {
++		err = au_i2c_read_byte(&buf[i], i + 1 < len);
++	}
++	au_i2c_stop();
++	return err;
++}
++
++static int
++au_i2c_write_raw(uint8_t reg, const uint8_t *buf, unsigned len)
++{
++	int err = au_i2c_start() ? 0 : ETIMEDOUT;
++	if (!err) {
++		err = au_i2c_write_byte((uint8_t)(AU_TFA_ADDR << 1));
++	}
++	if (!err) {
++		err = au_i2c_write_byte(reg);
++	}
++	for (unsigned i = 0; !err && i < len; ++i) {
++		err = au_i2c_write_byte(buf[i]);
++	}
++	au_i2c_stop();
++	return err;
++}
++
++static int
++au_read(uint8_t reg, uint16_t *val)
++{
++	uint8_t b[2] = {0, 0};
++	int err = au_i2c_read_raw(reg, b, 2);
++	if (!err) {
++		*val = au_i2c_le ? (uint16_t)(b[0] | (b[1] << 8)) :
++		    (uint16_t)((b[0] << 8) | b[1]);
++	}
++	return err;
++}
++
++static int
++au_write(uint8_t reg, uint16_t val)
++{
++	uint8_t b[2];
++	if (au_i2c_le) {
++		b[0] = (uint8_t)(val & 0xff);
++		b[1] = (uint8_t)(val >> 8);
++	} else {
++		b[0] = (uint8_t)(val >> 8);
++		b[1] = (uint8_t)(val & 0xff);
++	}
++	return au_i2c_write_raw(reg, b, 2);
++}
++
++static int
++au_update(uint8_t reg, uint16_t mask, uint16_t val)
++{
++	uint16_t cur = 0;
++	int err = au_read(reg, &cur);
++	if (err) {
++		return err;
++	}
++	return au_write(reg, (uint16_t)((cur & ~mask) | (val & mask)));
++}
++
++/* ------------------------------------------------------------------ */
++/* TFA9874 tables from mainline sound/soc/codecs/tfa9874.c (raphael).  */
++
++struct au_reg {
++	uint8_t reg;
++	uint16_t mask;
++	uint16_t val;
++};
++
++struct au_seq {
++	uint8_t reg;
++	uint16_t val;
++};
++
++static const struct au_seq tfa_init_0a74[] = {
++	{ 0x02, 0x22a8 }, { 0x51, 0x0020 }, { 0x52, 0x57dc }, { 0x58, 0x16a4 },
++	{ 0x61, 0x0110 }, { 0x66, 0x0701 }, { 0x6f, 0x00a3 }, { 0x70, 0x07f8 },
++	{ 0x73, 0x0007 }, { 0x74, 0x5068 }, { 0x75, 0x0d28 }, { 0x83, 0x0594 },
++	{ 0x84, 0x0001 }, { 0x85, 0x0001 }, { 0x88, 0x0000 }, { 0xc4, 0x2001 },
++};
++
++static const struct au_seq tfa_init_0b74[] = {
++	{ 0x02, 0x22a8 }, { 0x51, 0x0020 }, { 0x52, 0x57dc }, { 0x58, 0x16a4 },
++	{ 0x61, 0x0110 }, { 0x66, 0x0701 }, { 0x6f, 0x00a3 }, { 0x70, 0x07f8 },
++	{ 0x73, 0x0047 }, { 0x74, 0x5068 }, { 0x75, 0x0d28 }, { 0x83, 0x0595 },
++	{ 0x84, 0x0001 }, { 0x85, 0x0001 }, { 0x88, 0x0000 }, { 0xc4, 0x2001 },
++};
++
++static const struct au_seq tfa_init_0c74[] = {
++	{ 0x02, 0x22c8 }, { 0x52, 0x57dc }, { 0x53, 0x003e }, { 0x56, 0x0400 },
++	{ 0x61, 0x0110 }, { 0x6f, 0x00a5 }, { 0x70, 0x07f8 }, { 0x73, 0x0047 },
++	{ 0x74, 0x5098 }, { 0x75, 0x8d28 }, { 0x80, 0x0000 }, { 0x83, 0x0799 },
++	{ 0x84, 0x0081 },
++};
++
++static const struct au_reg tfa_device_regs[] = {
++	{ 0x20, 0xf000, 0x0000 }, { 0x21, 0x01ff, 0x00f1 },
++	{ 0x23, 0x0008, 0x0008 }, { 0x23, 0x0010, 0x0010 },
++	{ 0x26, 0x000f, 0x0000 }, { 0x26, 0xf000, 0x1000 },
++	{ 0x27, 0x000f, 0x0000 }, { 0x68, 0x0007, 0x0002 },
++	{ 0x68, 0x0018, 0x0008 }, { 0x68, 0x0060, 0x0040 },
++	{ 0x02, 0x07e0, 0x01e0 }, { 0x64, 0xc000, 0x4000 },
++	{ 0x74, 0x0008, 0x0008 }, { 0x88, 0x0003, 0x0002 },
++	{ 0x74, 0x3e00, 0x1000 }, { 0x8f, 0x0001, 0x0000 },
++	{ 0x74, 0x8000, 0x0000 }, { 0x70, 0x0180, 0x0180 },
++	{ 0xc4, 0x2000, 0x0000 }, { 0x66, 0x0001, 0x0000 },
++	{ 0x58, 0x01f0, 0x0010 }, { 0x6f, 0x0380, 0x0080 },
++	{ 0x85, 0x0002, 0x0002 }, { 0x84, 0x01e0, 0x0080 },
++	{ 0x6f, 0x0020, 0x0020 }, { 0x83, 0x003f, 0x0015 },
++	{ 0x83, 0x07c0, 0x0700 }, { 0xf8, 0xe000, 0x6000 },
++	{ 0x61, 0x03c0, 0x0100 }, { 0x61, 0x003c, 0x0010 },
++	{ 0x74, 0x01f0, 0x0090 }, { 0x75, 0x1f00, 0x0d00 },
++	{ 0x76, 0x7e00, 0x7e00 },
++};
++
++static const struct au_reg tfa_profile_regs[] = {
++	{ 0x00, 0x0010, 0x0010 },   /* DCA: enable the DC-DC converter */
++	{ 0x64, 0xc000, 0x4000 },   /* LPM1MODE */
++	{ 0x62, 0xc000, 0x0000 },   /* LNMODE */
++	{ 0x02, 0x000f, 0x0008 },   /* AUDFS: 48 kHz */
++};
++
++static void
++au_dump_regs(const char *tag)
++{
++	static const uint8_t regs[] = {
++		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
++		0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
++		0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
++		0x51, 0x52, 0x64, 0x68, 0x74, 0x83, 0x84, 0x85, 0x88,
++		0xa0, 0xa1, 0xfb,
++	};
++	printf("SWEET AUDIO: TFA regs %s\n", tag);
++	for (unsigned i = 0; i < sizeof(regs); ++i) {
++		uint16_t v = 0;
++		int err = au_read(regs[i], &v);
++		printf("SWEET AUDIO:   reg %02x = %04x (err=%d)\n", regs[i], v, err);
++	}
++}
++
++static const struct au_seq *
++au_optimal_settings(uint16_t rev, unsigned *count)
++{
++	switch (rev) {
++	case 0x0a74:
++		*count = sizeof(tfa_init_0a74) / sizeof(tfa_init_0a74[0]);
++		return tfa_init_0a74;
++	case 0x0b74:
++		*count = sizeof(tfa_init_0b74) / sizeof(tfa_init_0b74[0]);
++		return tfa_init_0b74;
++	case 0x0c74:
++		*count = sizeof(tfa_init_0c74) / sizeof(tfa_init_0c74[0]);
++		return tfa_init_0c74;
++	default:
++		*count = 0;
++		return NULL;
++	}
++}
++
++static int
++au_tfa_init(uint16_t rev)
++{
++	unsigned count = 0;
++	const struct au_seq *seq = au_optimal_settings(rev, &count);
++	uint16_t key = 0;
++	int err;
++
++	/* mainline tfa9874_init_sequence(): soft reset / DCA write, unlock MTP */
++	err = au_write(AU_TFA_STATUS, 0x0010);
++	if (err) {
++		return err;
++	}
++	err = au_write(0x0f, 0x5a6b);
++	if (!err) {
++		err = au_read(0xfb, &key);
++	}
++	if (!err) {
++		err = au_write(0xa0, (uint16_t)(key ^ 0x005a));
++	}
++	if (!err) {
++		err = au_write(0xa1, 0x005a);
++	}
++	if (!err) {
++		err = au_write(0x0f, 0);
++	}
++	if (err) {
++		return err;
++	}
++	printf("SWEET AUDIO: TFA rev=%04x key=%04x optimal=%u\n", rev, key, count);
++	for (unsigned i = 0; !err && i < count; ++i) {
++		err = au_write(seq[i].reg, seq[i].val);
++	}
++	for (unsigned i = 0; !err && i < sizeof(tfa_device_regs) /
++	    sizeof(tfa_device_regs[0]); ++i) {
++		err = au_update(tfa_device_regs[i].reg, tfa_device_regs[i].mask,
++		    tfa_device_regs[i].val);
++	}
++	for (unsigned i = 0; !err && i < sizeof(tfa_profile_regs) /
++	    sizeof(tfa_profile_regs[0]); ++i) {
++		err = au_update(tfa_profile_regs[i].reg, tfa_profile_regs[i].mask,
++		    tfa_profile_regs[i].val);
++	}
++	return err;
++}
++
++static int
++au_tfa_power(bool on)
++{
++	int err;
++	if (on) {
++		err = au_update(AU_TFA_STATUS, TFA_STATUS_PWDN, 0);
++		if (!err) {
++			err = au_update(AU_TFA_MANSCONF, TFA_MANSCONF_BIT,
++			    TFA_MANSCONF_BIT);
++		}
++		if (!err) {
++			err = au_update(AU_TFA_STATUS, TFA_STATUS_AMPE,
++			    TFA_STATUS_AMPE);
++		}
++	} else {
++		err = au_update(AU_TFA_STATUS, TFA_STATUS_AMPE, 0);
++		if (!err) {
++			err = au_update(AU_TFA_STATUS, TFA_STATUS_PWDN,
++			    TFA_STATUS_PWDN);
++		}
++	}
++	return err;
++}
++
++/* ------------------------------------------------------------------ */
++/* Software I2S streaming and /dev/sweet_audio PCM ring buffer.        */
++
++#define AU_RING_FRAMES   16384u          /* 341 ms at 48 kHz */
++#define AU_RING_MASK     (AU_RING_FRAMES - 1u)
++#define AU_IDLE_FRAMES   12000u          /* 250 ms underrun -> amp off */
++#define AU_PREAMBLE      480u            /* 10 ms zeros while PLL locks */
++
++struct au_stereo {
++	int16_t l;
++	int16_t r;
++};
++
++static struct au_stereo au_ring[AU_RING_FRAMES];
++static uint32_t au_head __attribute__((aligned(64)));  /* consumer */
++static uint32_t au_tail __attribute__((aligned(64)));  /* producer */
++static int au_wr_chan;
++static int au_amp_on;
++static bool au_ready;
++static int au_cmajor = -1;
++static LCK_GRP_DECLARE(sweet_audio_grp, "sweet_audio");
++static LCK_MTX_DECLARE(sweet_audio_wr_lock, &sweet_audio_grp);
++
++static void
++au_wait_wr(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&au_wr_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint64_t
++au_now_ns(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++static void
++au_timing_init(void)
++{
++	uint64_t tps = 0;
++	clock_interval_to_absolutetime_interval(1000, NSEC_PER_MSEC, &tps);
++	/* 48000 frames/s x 64 half-bits/frame; keep 8 fractional bits */
++	au_half_x256 = (tps * 256ull) / (48000ull * 64ull);
++	printf("SWEET AUDIO: timebase %llu ticks/s, half-bit %llu/256 tick\n",
++	    (unsigned long long)tps, (unsigned long long)au_half_x256);
++}
++
++/* One standard I2S frame: 32 BCLK, left slot then right slot (16 bits each),
++ * data delayed one BCLK from WS transitions (right LSB carried into the
++ * next frame's k=0 slot). */
++static inline void
++au_send_frame(uint64_t *php, int16_t l, int16_t r, unsigned *carryp)
++{
++	uint64_t ph = *php;
++	unsigned carry = *carryp;
++	uint16_t ul = (uint16_t)l, ur = (uint16_t)r;
++
++	for (unsigned k = 0; k < 32; ++k) {
++		unsigned bit;
++		if (k == 0) {
++			bit = carry;
++		} else if (k <= 16) {
++			bit = (ul >> (16 - k)) & 1u;
++		} else {
++			bit = (ur >> (32 - k)) & 1u;
++		}
++		uint32_t ws_v = (k >= 16) ? 2u : 0u;
++		uint32_t din_v = bit ? 2u : 0u;
++		uint64_t target = ph >> 8;
++
++		while (mach_absolute_time() < target) {
++		}
++		*au_bck = 0;
++		if (ws_v != au_last_ws) {
++			*au_ws = ws_v;
++			au_last_ws = ws_v;
++		}
++		if (din_v != au_last_din) {
++			*au_din = din_v;
++			au_last_din = din_v;
++		}
++		ph += au_half_x256;
++		target = ph >> 8;
++		while (mach_absolute_time() < target) {
++		}
++		*au_bck = 2;
++		ph += au_half_x256;
++	}
++	*php = ph;
++	*carryp = ur & 1u;
++}
++
++static void
++au_i2s_pins(void)
++{
++	/* idle: BCK low, WS high (so the first frame generates a WS edge) */
++	au_pin(AU_PIN_BCK, 0, 0, 3, true, false);
++	au_pin(AU_PIN_WS, 0, 0, 3, true, true);
++	au_pin(AU_PIN_DIN, 0, 0, 3, true, false);
++	au_pin(AU_PIN_SD1, 0, 0, 0, false, false);
++	au_last_ws = ~0u;
++	au_last_din = ~0u;
++	au_bck = (volatile uint32_t *)(au_page_for_pin(AU_PIN_BCK) + AU_REG_IO);
++	au_ws = (volatile uint32_t *)(au_page_for_pin(AU_PIN_WS) + AU_REG_IO);
++	au_din = (volatile uint32_t *)(au_page_for_pin(AU_PIN_DIN) + AU_REG_IO);
++	printf("SWEET AUDIO: I2S pins cfg bck=%#x ws=%#x din=%#x\n",
++	    au_pin_rd(AU_PIN_BCK, AU_REG_CFG), au_pin_rd(AU_PIN_WS, AU_REG_CFG),
++	    au_pin_rd(AU_PIN_DIN, AU_REG_CFG));
++}
++
++/* Copy up to nframes from uio into the ring; called with wr lock held and
++ * space already verified.  Advances au_tail by the frames actually copied. */
++static int
++au_ring_put_locked(struct uio *uio, uint32_t nframes, uint32_t *donep)
++{
++	uint32_t tail = __atomic_load_n(&au_tail, __ATOMIC_RELAXED);
++	uint32_t idx = tail & AU_RING_MASK;
++	uint32_t first = AU_RING_FRAMES - idx;
++	ssize_t before;
++	uint32_t done;
++	int err;
++
++	if (first > nframes) {
++		first = nframes;
++	}
++	before = uio_resid(uio);
++	err = uiomove((caddr_t)&au_ring[idx], (int)(first * sizeof(struct au_stereo)), uio);
++	done = (uint32_t)((before - uio_resid(uio)) / (ssize_t)sizeof(struct au_stereo));
++	if (done == first && first < nframes && !err) {
++		before = uio_resid(uio);
++		err = uiomove((caddr_t)&au_ring[0],
++		    (int)((nframes - first) * sizeof(struct au_stereo)), uio);
++		done += (uint32_t)((before - uio_resid(uio)) /
++		    (ssize_t)sizeof(struct au_stereo));
++	}
++	if (done) {
++		tail += done;
++		__atomic_store_n(&au_tail, tail, __ATOMIC_RELEASE);
++	}
++	*donep = done;
++	return err;
++}
++
++static int
++sweet_audio_open(__unused dev_t dev, __unused int flags,
++    __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++sweet_audio_close(__unused dev_t dev, __unused int flags,
++    __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++sweet_audio_ioctl(__unused dev_t dev, __unused u_long cmd,
++    __unused caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	return ENOTTY;
++}
++
++static int
++sweet_audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint8_t junk[256];
++	int err = 0;
++
++	if (uio_resid(uio) <= 0) {
++		return 0;
++	}
++	if (uio_resid(uio) & 3) {
++		return EINVAL;
++	}
++	uint32_t remain = (uint32_t)(uio_resid(uio) / 4);
++	unsigned stalls = 0;
++
++	while (remain > 0) {
++		lck_mtx_lock(&sweet_audio_wr_lock);
++		uint32_t tail = __atomic_load_n(&au_tail, __ATOMIC_RELAXED);
++		uint32_t head = __atomic_load_n(&au_head, __ATOMIC_ACQUIRE);
++		uint32_t freef = AU_RING_FRAMES - (tail - head);
++		if (freef == 0) {
++			lck_mtx_unlock(&sweet_audio_wr_lock);
++			if (++stalls > 50) {
++				/* Consumer stalled: drop the rest rather than block
++				 * the HAL IO thread forever. */
++				while (uio_resid(uio) > 0) {
++					ssize_t n = uio_resid(uio);
++					if (n > (ssize_t)sizeof(junk)) {
++						n = sizeof(junk);
++					}
++					err = uiomove((caddr_t)junk, (int)n, uio);
++					if (err) {
++						return err;
++					}
++				}
++				return 0;
++			}
++			au_wait_wr(1);
++			continue;
++		}
++		uint32_t n = (freef < remain) ? freef : remain;
++		uint32_t done = 0;
++		err = au_ring_put_locked(uio, n, &done);
++		lck_mtx_unlock(&sweet_audio_wr_lock);
++		remain -= done;
++		if (err) {
++			return err;
++		}
++		if (done == 0) {
++			return EIO;
++		}
++		stalls = 0;
++	}
++	return 0;
++}
++
++static const struct cdevsw sweet_audio_cdevsw = {
++	.d_open       = sweet_audio_open,
++	.d_close      = sweet_audio_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = sweet_audio_write,
++	.d_ioctl      = sweet_audio_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++};
++
++/* ------------------------------------------------------------------ */
++/* Audio thread: probe/init TFA9874 once, then drain the ring forever. */
++
++static bool
++au_probe_init(void)
++{
++	au_wait(2000);
++
++	au_rst_page = ml_io_map(AU_TLMM_PA + AU_PIN_RST * AU_TLMM_PAGE,
++	    AU_TLMM_PAGE);
++	au_i2c_page = ml_io_map(AU_TLMM_PA + AU_PIN_SDA * AU_TLMM_PAGE,
++	    2 * AU_TLMM_PAGE);
++	au_i2s_page = ml_io_map(AU_TLMM_PA + AU_PIN_BCK * AU_TLMM_PAGE,
++	    5 * AU_TLMM_PAGE);
++	if (!au_rst_page || !au_i2c_page || !au_i2s_page) {
++		printf("SWEET AUDIO: TLMM map failed (%#llx %#llx %#llx)\n",
++		    (unsigned long long)au_rst_page,
++		    (unsigned long long)au_i2c_page,
++		    (unsigned long long)au_i2s_page);
++		return false;
++	}
++
++	/* TFA9874 reset pulse: high 10 ms, low 10 ms (mainline probe). */
++	au_pin(AU_PIN_RST, 0, 0, 3, true, true);
++	delay(10000);
++	au_pin(AU_PIN_RST, 0, 0, 3, true, false);
++	delay(10000);
++
++	/* I2C1 pins: bit-bang as open-drain GPIOs; external pull-ups expected. */
++	au_pin(AU_PIN_SDA, 0, 0, 0, false, false);
++	au_pin(AU_PIN_SCL, 0, 0, 0, false, false);
++	delay(100);
++	printf("SWEET AUDIO: I2C idle sda=%u scl=%u\n",
++	    au_gpio_in(AU_PIN_SDA), au_gpio_in(AU_PIN_SCL));
++	if (!au_gpio_in(AU_PIN_SDA) || !au_gpio_in(AU_PIN_SCL)) {
++		au_pin(AU_PIN_SDA, 0, 3, 0, false, false);
++		au_pin(AU_PIN_SCL, 0, 3, 0, false, false);
++		delay(100);
++		printf("SWEET AUDIO: I2C with pull-ups sda=%u scl=%u\n",
++		    au_gpio_in(AU_PIN_SDA), au_gpio_in(AU_PIN_SCL));
++	}
++
++	uint8_t raw[2] = {0, 0};
++	int err = au_i2c_read_raw(AU_TFA_REV, raw, 2);
++	printf("SWEET AUDIO: TFA probe reg03 err=%d raw=%02x %02x\n",
++	    err, raw[0], raw[1]);
++	if (err) {
++		return false;
++	}
++	uint16_t rev_be = (uint16_t)((raw[0] << 8) | raw[1]);
++	uint16_t rev_le = (uint16_t)(raw[0] | (raw[1] << 8));
++	uint16_t rev = 0;
++	if ((rev_be & 0xffu) == 0x74u) {
++		au_i2c_le = 0;
++		rev = rev_be;
++	} else if ((rev_le & 0xffu) == 0x74u) {
++		au_i2c_le = 1;
++		rev = rev_le;
++	} else {
++		printf("SWEET AUDIO: not a TFA9874 (be=%04x le=%04x)\n",
++		    rev_be, rev_le);
++		return false;
++	}
++	printf("SWEET AUDIO: TFA9874 rev=%04x (%s endian)\n",
++	    rev, au_i2c_le ? "little" : "big");
++
++	err = au_tfa_init(rev);
++	if (err) {
++		printf("SWEET AUDIO: TFA init err=%d\n", err);
++		return false;
++	}
++	au_i2s_pins();
++	au_timing_init();
++	err = au_tfa_power(false);
++	if (err) {
++		printf("SWEET AUDIO: TFA power-down err=%d\n", err);
++		return false;
++	}
++	au_amp_on = 0;
++	au_ready = true;
++	printf("SWEET AUDIO: ready\n");
++	return true;
++}
++
++static void
++au_thread(void *arg, wait_result_t result)
++{
++	(void)arg;
++	(void)result;
++	unsigned starts = 0, stops = 0;
++
++	while (!au_probe_init()) {
++		printf("SWEET AUDIO: probe failed; retrying in 1s\n");
++		au_wait(1000);
++	}
++
++	uint32_t head = 0;
++	for (;;) {
++		uint32_t tail = __atomic_load_n(&au_tail, __ATOMIC_ACQUIRE);
++		if (tail == head) {
++			au_wait(5);
++			continue;
++		}
++
++		if (!au_amp_on) {
++			int perr = au_tfa_power(true);
++			if (perr) {
++				printf("SWEET AUDIO: amp power-up err=%d\n", perr);
++				au_wait(50);
++				continue;
++			}
++			delay(1000);
++			au_amp_on = 1;
++		}
++		starts++;
++
++		uint64_t ph = mach_absolute_time() << 8;
++		unsigned carry = 0;
++		unsigned idle_frames = 0, zero_frames = 0, preamble = AU_PREAMBLE;
++		uint64_t frames = 0;
++
++		for (;;) {
++			int16_t l = 0, r = 0;
++			if (preamble > 0) {
++				preamble--;
++			} else {
++				tail = __atomic_load_n(&au_tail, __ATOMIC_ACQUIRE);
++				if (head != tail) {
++					struct au_stereo smp = au_ring[head & AU_RING_MASK];
++					l = smp.l;
++					r = smp.r;
++					head++;
++					idle_frames = 0;
++				} else {
++					zero_frames++;
++					if (++idle_frames >= AU_IDLE_FRAMES) {
++						break;
++					}
++				}
++			}
++			au_send_frame(&ph, l, r, &carry);
++			if (((++frames) & 63u) == 0) {
++				__atomic_store_n(&au_head, head, __ATOMIC_RELEASE);
++			}
++		}
++		__atomic_store_n(&au_head, head, __ATOMIC_RELEASE);
++		*au_bck = 0;
++		(void)au_tfa_power(false);
++		au_amp_on = 0;
++		stops++;
++		if (frames >= 4800) {
++			printf("SWEET AUDIO: stop frames=%llu zero=%u starts=%u stops=%u\n",
++			    (unsigned long long)frames, zero_frames, starts, stops);
++		}
++	}
++}
++
++void
++sweet_audio_init(void)
++{
++	thread_t thread;
++	if (!sweet_board_raphael()) {
++		return;
++	}
++	int enabled = 1;
++	(void)PE_parse_boot_argn("sweetaudio", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("SWEET AUDIO: disabled (sweetaudio=0)\n");
++		return;
++	}
++	if (au_cmajor < 0) {
++		au_cmajor = cdevsw_add(-1, &sweet_audio_cdevsw);
++		if (au_cmajor < 0) {
++			printf("SWEET AUDIO: cdevsw_add failed %d\n", au_cmajor);
++			return;
++		}
++		devfs_make_node(makedev(au_cmajor, 0), DEVFS_CHAR,
++		    UID_ROOT, GID_WHEEL, 0666, "sweet_audio");
++	}
++	kern_return_t kr = kernel_thread_start(au_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("SWEET AUDIO: kernel_thread_start failed %d\n", kr);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@
+ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
++bsd/dev/sweet_audio.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_reboot.c			standard
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -70,6 +70,7 @@
+ extern void sweet_keys_init(void);
+ extern void sweet_reboot_init(void);
+ extern void sweet_touch_init(void);
++extern void sweet_audio_init(void);
+ extern void beryllium_wlan_init(void);
+ extern void sweet_usb_probe(void);
+ extern void sweet_cpufreq_max(void);
+@@ -1153,6 +1154,7 @@
+ 	sweet_keys_init();
+ 	sweet_reboot_init();	/* beryllium: PS_HOLD reset + reboot reason, SWEET REBOOT: */
+ 	sweet_touch_init();
++	sweet_audio_init();
+ 	sweet_usb_probe();
+ 	sweet_a630_probe();	/* sweetgpu=N, beryllium only, off by default */
+ 	beryllium_wlan_init();      /* boot-arg sweetwlan=N, off by default */

@@ -1,0 +1,47 @@
+--- a/bsd/net/rtsock.c
++++ b/bsd/net/rtsock.c
+@@ -75,6 +75,7 @@
+ #include <sys/mcache.h>
+ #include <kern/locks.h>
+ #include <sys/codesign.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <net/if.h>
+ #include <net/route.h>
+@@ -561,6 +562,36 @@
+ 			    RTM->rtm_index, RTM->rtm_flags);
+ 		}
+ 	}
++	/*
++	 * SWEET (boot-arg wifipref=1): the USB debug link (ue0) has a saved static service with
++	 * router 192.168.7.1; configd otherwise installs its default route unscoped, so apps use
++	 * ue0 (and the host PC, which has no router) instead of Wi-Fi. Drop ue0's default route and
++	 * make the Wi-Fi default route global.
++	 */
++	if (RTM->rtm_type == RTM_ADD && info.rti_info[RTAX_DST] != NULL &&
++	    info.rti_info[RTAX_DST]->sa_family == AF_INET &&
++	    SIN(info.rti_info[RTAX_DST])->sin_addr.s_addr == INADDR_ANY &&
++	    (info.rti_info[RTAX_NETMASK] == NULL ||
++	    (info.rti_info[RTAX_NETMASK]->sa_family == AF_INET &&
++	    SIN(info.rti_info[RTAX_NETMASK])->sin_addr.s_addr == INADDR_ANY)) &&
++	    info.rti_info[RTAX_GATEWAY] != NULL && info.rti_info[RTAX_GATEWAY]->sa_family == AF_INET) {
++		uint32_t wifipref = 0;
++		uint32_t gw = ntohl(SIN(info.rti_info[RTAX_GATEWAY])->sin_addr.s_addr);
++
++		if (PE_parse_boot_argn("wifipref", &wifipref, sizeof(wifipref)) && wifipref != 0) {
++			if (gw == 0xc0a80701u) {
++				printf("SWEET NET: wifipref: dropped the ue0 default route via 192.168.7.1\n");
++				error = 0;
++				goto flush;
++			}
++			if (RTM->rtm_flags & RTF_IFSCOPE) {
++				printf("SWEET NET: wifipref: the default route via %u.%u.%u.%u is global\n",
++				    gw >> 24, (gw >> 16) & 0xff, (gw >> 8) & 0xff, gw & 0xff);
++				RTM->rtm_flags &= ~RTF_IFSCOPE;
++				ifscope = IFSCOPE_NONE;
++			}
++		}
++	}
+ #endif
+ 	switch (RTM->rtm_type) {
+ 	case RTM_ADD:

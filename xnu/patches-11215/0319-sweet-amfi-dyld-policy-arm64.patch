@@ -1,0 +1,43 @@
+xnu: grant amfi_check_dyld_policy_self allow bits to arm64 processes too
+
+dyld marks every process without AMFI policy answers as restricted and then refuses
+@rpath / @executable_path expansion ("security policy does not allow @ path").
+That left unsigned/third-party arm64 apps unable to load their embedded Swift frameworks
+from App.app/Frameworks at launch (Firefox Client died in dyld). The policy syscall
+already grants all AMFI_DYLD_OUTPUT_ALLOW_* bits to arm64e processes; do the same for
+arm64 processes whenever sweetarm64e=1.
+
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -529,8 +529,12 @@
+  * struct { uint64_t input_flags; uint64_t *output_flags; } (disassembled in
+  * dyld 22H352: stp output-slot,input to sp+8/sp+0x10, [sp+0x18] = &output).
+  * ENOPOLICY makes dyld treat the process as restricted: no DYLD_* env vars,
+- * no @-paths, no DYLD_PRINT_*. For arm64e processes (iOS 18 userland, only
+- * with sweetarm64e=1) every AMFI_DYLD_OUTPUT_ALLOW_* bit (0x3ff) is granted.
++ * no @-paths, no DYLD_PRINT_*. On real iOS every process gets the policy;
++ * arm64 third-party apps need the @-path bits too (their embedded Swift
++ * frameworks are loaded through @rpath / @executable_path), so grant every
++ * AMFI_DYLD_OUTPUT_ALLOW_* bit (0x3ff) to arm64 and arm64e processes when
++ * sweetarm64e=1. Gating this on sweet_proc_is_arm64e(p) broke every arm64
++ * IPA at dyld startup ("security policy does not allow @ path expansion").
+  */
+ #define SWEET_AMFI_OP_DYLD_POLICY       0x5a
+ #define SWEET_AMFI_DYLD_ALLOW_ALL       0x3ffULL
+@@ -541,7 +545,6 @@
+ };
+ 
+ extern bool sweet_arm64e_enabled(void);
+-extern bool sweet_proc_is_arm64e(struct proc *p);
+ static uint64_t sweet_amfi_ops_seen[4];
+ 
+ static int
+@@ -557,7 +560,7 @@
+ 		uint64_t state = 0x86;
+ 		return copyout(&state, arg, sizeof(state));
+ 	}
+-	if (call == SWEET_AMFI_OP_DYLD_POLICY && sweet_arm64e_enabled() && sweet_proc_is_arm64e(p)) {
++	if (call == SWEET_AMFI_OP_DYLD_POLICY && sweet_arm64e_enabled()) {
+ 		struct sweet_amfi_dyld_policy_req req;
+ 		uint64_t allow = SWEET_AMFI_DYLD_ALLOW_ALL;
+ 		int error = copyin(arg, &req, sizeof(req));

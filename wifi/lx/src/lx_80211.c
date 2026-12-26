@@ -715,10 +715,15 @@ static void
 frame_send(struct lx_radio *radio, struct sk_buff *skb)
 {
 	struct ieee80211_tx_control control = { .sta = radio->sta };
-	if (radio->sae && radio->pairwise_key && ieee80211_is_robust_mgmt_frame(skb)) {
-		skb->data[1] |= 0x40;
-		IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
-	}
+	/*
+	 * Management frames here go through ath10k's WMI management-TX path, which
+	 * does not carry a key index / hardware encryption.  Marking a robust
+	 * management frame (the deauthentication sent when leaving a WPA3/PMF
+	 * network) protected and attaching the pairwise key made the WCN3990
+	 * firmware crash as soon as a connected station was powered off or left;
+	 * the crash tore WLFW down and the next join failed with -58/-19.  Send
+	 * management frames unprotected instead.
+	 */
 
 	bool eapol = skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e;
 	if (eapol) {
@@ -1806,11 +1811,15 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		}
 	}
 	lx_os_unlock();
-	for (unsigned attempt = 0; attempt < 3 && !target->found; attempt++) {
+	unsigned tries = lx_os_option("wifi_morescans") ? 10 : 3;
+	for (unsigned attempt = 0; attempt < tries && !target->found; attempt++) {
 		station_scan(radio, name, name_length, false, NULL);
+		if (!target->found) {
+			lx_pause_ms(200);
+		}
 	}
 	if (!target->found) {
-		lx_tell("lx: THE NETWORK THAT IS WANTED WAS NOT HEARD (a name of %u bytes), in three scans\n", name_length);
+		lx_tell("lx: THE NETWORK THAT IS WANTED WAS NOT HEARD (a name of %u bytes), in %u scans\n", name_length, tries);
 		return (ENOENT);
 	}
 	channel = linuxkpi_ieee80211_get_channel(hw->wiphy, target->frequency);
@@ -2182,7 +2191,15 @@ boundary_power(bool on)
 		station_leave(radio);
 		lx_tell("lx: the network is left\n");
 	}
-	station_down(radio);
+	/*
+	 * Keep the interface and the firmware up while the switch is off.  Taking the
+	 * radio down (station_down -> ath10k_stop -> QMI WLFW_OFF) makes this
+	 * WCN3990's WLFW service leave and re-register; ath10k treats that as a
+	 * firmware crash/recovery (CRASH_FLUSH/RECOVERY) and the next start fails
+	 * in ath10k_hw_power_on with -ENODEV (-19) forever.  Off still disconnects
+	 * and wifid still sees the power state: station_up() below then returns 0
+	 * without touching the driver, and scans/joins work again.
+	 */
 	return (0);
 }
 
@@ -2196,6 +2213,16 @@ boundary_scan(const struct hakios_sta_scan *what)
 
 	if (radio == NULL || !radio->registered) {
 		return (ENXIO);
+	}
+	/* While joined or joining, a scan takes the radio off channel and drops beacons/handshake frames;
+	 * the access point then deauthenticates us.  Serve the last scan's results instead (the heard list
+	 * is kept from the join scan or the last scan before joining). */
+	if (radio->joined || radio->joining) {
+		static unsigned cached;
+		if (cached++ < 4) {
+			lx_tell("lx: scan while joined: answering from the last scan (%u access points)\n", radio->heard_count);
+		}
+		return (0);
 	}
 	if ((error = station_up(radio)) != 0) {
 		return (error);

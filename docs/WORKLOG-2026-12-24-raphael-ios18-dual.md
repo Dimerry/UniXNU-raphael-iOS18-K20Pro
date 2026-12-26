@@ -210,3 +210,253 @@ Notes: omit `sweetfb_holdflush=1` (diagnostic only, causes CPU copy fallbacks). 
   previous test and was rebooted back to Android).
 - Known remaining issues: lock-screen/home wallpaper is black after the lock-screen frame-drop work (PhotoPoster /
   PosterBoard path), some Settings icons are missing on all iOS 18 kernels, and Bluetooth needs the next hardware run.
+
+## Addendum — 2026-12-25 night / 2026-12-26 early: Wi-Fi 18 join + power, Safari, BLE LE scan fix (bt29–bt33)
+
+- Kernel artifacts: `out/kernel.development.sweet.iosonly-bt33` (20,267,920 B, sha256
+  `3576f6ba38cec20649d3154fd167f357dd8fbf88fee457c54d900f4ede6b9378`) in
+  `out/rec-ios18-bt33.img` (sha256 `54a277c66f3417cf7535d06bb9c4a424241ca4e68f553640a25ab388983df146`);
+  currently flashed to `recovery` (bt29–bt32 are in `out/rec-ios18-bt29..bt32.img`).
+- Wi-Fi:
+  - bt29: iOS 18 scan requests are 5528 bytes; `SCAN_REQ` length layout extended and all channels scanned
+    (`hakios.apple80211.c`). Candidate list works.
+  - bt30: iOS 18 ASSOCIATE is 900 bytes; added `apple80211_assoc_ios18`
+    (`ssid_len@0x10`, `ssid@0x14`, `bssid@0x34`, `key_len@0x40`, `key_cipher@0x44`, `key@0x4c`).
+    Verified join of ASUS, DHCP 192.168.1.53, IPv6.
+  - bt31: Wi-Fi switch off/on root cause: `/private/var/preferences/SystemConfiguration/com.apple.wifi.plist`
+    had `AllowEnable=0`, so wifid started with `wirelessPowerOn=OFF`; when the radio appeared later, the driver
+    raised device power ON, making `SET POWER OFF` a no-op in `WiFiManagerSetPower`. `hakios.sta.c` now:
+    remembers `sta_on` before `sta_ops` exists, accepts early `ask_power`, returns OFF for `get 19` until the
+    station attaches, and emits `HAKIOS_STA_DRIVER` + `POWER` to match the saved state at attach. Verified both
+    startup paths with `AllowEnable=0` and `AllowEnable=1` in kernel logs. On the phone the plist was changed to
+    `AllowEnable=1` (backup: `/private/var/tmp/com.apple.wifi.plist.allow0.bak`).
+- Safari: bt28 full rebuild lost the manual dylib inject in `kern_exec.c`; `MobileSafari` was not getting
+  `libsafari-helper.dylib`. Added `0314-sweet-helper-inject.patch`, restored injection for `fairplayd.H2` and
+  `MobileSafari` (boot logs show `SWEET INJECT ...` + `helper exec flags 0x22000005`).
+- Bluetooth LE scan (`0317-sweet-bt-le-periodic-list-size.patch`):
+  - Root cause found on live hardware with a temporary kernel-control client (`out/sweet_btctl`): WCN3998
+    answers **LE Read Periodic Advertiser List Size (0x204a)** with success/size 3, but after that the
+    controller rejects legacy `LE Set Scan Parameters (0x200b)`, `LE Set Scan Enable (0x200c)` and
+    `LE Read Advertising Channel Tx Power (0x2007)` with `Command Disallowed (0x0c)` until reset. Apple's
+    bluetoothd sends 0x204a during init before the first scan, so LE scanning was permanently dead.
+  - The earlier bt32 experiment forcing `Write LE Host Support` Simultaneous_LE_Host 1 → 0 was unrelated and
+    removed (patch 0316 deleted).
+  - 0317 intercepts 0x204a locally and answers `Command Complete status 0 param=3` (same value the controller
+    reported), never sending it to the controller. Verified in bt33 boot log: 0x204a logged once as answered by
+    kernel, **zero** `LE opcode ... Command Disallowed` lines, HCI RX packets increasing during scans.
+    BLE scan enable is still to be verified visually in Settings.
+- Current incident (2026-12-26 ~01:29): while using host LLDB + `/usr/libexec/debugserver --waitfor=amsfp2` to
+  inspect AppleMediaServices, the phone stopped responding; kernel console last line at 01:29:25, USB Ethernet
+  `en5` disappeared after a host `USBDeviceReEnumerate` attempt. Host port stats show 109 address/enumeration
+  failures, so the phone needs a physical power-button reset (hold ~10 s), then normal boot returns to Android;
+  re-enter iOS with `adb reboot bootloader` → flash/keep `rec-ios18-bt33.img` in recovery → `fastboot reboot` →
+  `adb reboot recovery`. Avoid leaving debugserver attached / don't force-kill debugserver sessions; prefer
+  static/helper diagnostics.
+- FairPlay/AMS status (offline analysis): helper `ok1200 ool1200` is received by AMS as a valid 212-byte MIG
+  reply (outblob/count/port/3 scalars parsed in lldb trace), but `AMSFairPlayGetHardwareInfo` (`hwraw`) still
+  returns `-42018`, `AMSFairPlayGetDeviceType` (`dtraw`) `-42605`; helper fails MIG 1202/1203 with
+  `KERN_FAILURE`. Wires: 1203 is a 24-byte no-arg call → 52-byte reply with 4 u32 outputs; 1202 is an 84-byte
+  call with 1 OOL 16-byte hash + inline 16 bytes → 72-byte complex OOL reply. OneiOS docs (`/tmp/sapd.md`)
+  confirm that even with FairPlay hardware info, Weather/Stocks need the local SAPD Mescal signer +
+  `libhakios-mescal.dylib` hooks; just fixing fairplayd MIG is not enough for full AMS requests.
+- Known still open: status bar Wi-Fi disconnected-state display, actual speaker sound (needs WCD9340/LPASS ADSP
+  driver), FairPlay/AMS (needs real Mescal/SAPD signing path), visual BLE scan/UI tests, Wi-Fi switch/restart
+  persistence validation after reboot.
+
+## Addendum — 2026-12-26 morning: FairPlay MIG 1200/1202/1203 experiments, lost FairPlayIOKit bridge in bt28+
+
+- No new kernel image was built/flashed; `recovery` remains `out/rec-ios18-bt33.img`. The phone is back on the
+  stable `/usr/lib/libfairplay-helper.dylib` (`out/libfairplay-helper.dylib`, sha256 `c08a8fb9...`; rebuilt inode
+  with `rm` + `cp`, fairplayd restarted and reloaded it). Diagnostic state restored to `/private/var/tmp/fp_mode =
+  ok1200 ool1200`, `fp_inline_1200.hex` / `fp_rsp_1200.hex` = 24-byte `01000000..`, `fp_scalars_1200.hex = 0`.
+  The experimental real-MIG branches were removed from `research/fairplay/sweet_fp_serve.c` again.
+- Offline/device-side experiments against `fairplayd.H2` MIG (using helper probe builds with `/private/var/tmp/fp_mode`):
+  - MIG 1203 (`0x23a0` wrapper) is a no-arg query whose real implementation (`0x487c`) simply returns
+    `KERN_SUCCESS` with four fixed u32 outputs `74, 28, 0, 42`. The existing fake 52-byte reply is byte-identical
+    to the real one; no further work needed there.
+  - MIG 1202 real handler (`0x222c` wrapper -> impl `0x4230`) crashes `fairplayd.H2` with SIGSEGV when called
+    directly from the helper (pc in shared cache, pushed from the helper after the wrapper); do not enable the
+    `real1202` diagnostic mode. Fake 1202 success changes `dtraw` from `-42605` to `-42023`, but still fails.
+  - MIG 1200 (`0x1fb8` wrapper -> impl `0x5390`) request is 64 bytes: complex, 1 OOL descriptor holding the
+    1122-byte DER certificate, NDR, three u32 args `(2, 2, 1122)`. Its 212-byte reply layout in the helper is
+    correct: OOL descriptor @0x1c (flags @0x24, size @0x28), port descriptor @0x2c, NDR @0x38, in/out u32 @0x40,
+    128-byte inline out @0x44, OOL out length @0xc4, three u32 scalars @0xc8..0xd3. Varying inline/scalar contents
+    or OOL length (24 vs 128 bytes) still gives `hwraw = -42018`; an empty OOL reply (`plen=0`) gives `hwraw =
+    -42023`. Inline and OOL bytes are clearly consumed/validated beyond MIG shape, and fake zeros/ones cannot
+    satisfy it — `AMSFairPlayGetHardwareInfo` / `GetDeviceType` need real FairPlay semantics, not a MIG stub.
+- Important regression found while reviewing old logs: **bt23–bt27 kernels contained a minimal software
+  `com_apple_driver_FairPlayIOKit` bridge** (`SWEET FP:` kernel messages; classes
+  `com_apple_driver_FairPlayIOKit` / `com_apple_driver_FairPlayIOKitUserClient`; selectors 22/23/21/40/26;
+  `fairplayd.H2` ran ~2.2–2.5 s and drove selectors 22/23/21 before exiting). That manual kernel change (like the
+  manual `kern_exec.c` helper inject) was lost in the bt28 full rebuild; bt33 logs show
+  `IOK fairplayd.H2: matching com_apple_driver_FairPlayIOKit -> 0 found` and `fairplayd leaving via destructor
+  after 25 ms`. The source of that bridge is no longer in the worktree (only bt27 kernel binary retains it).
+  Note the old minimal selector-26 response made `fairplaydeviceidentityd` crash (`far=0x100000060`), so it should
+  not be restored blindly.
+  - The full OneiOS solution is larger: a complete software FairPlayIOKit bridge
+    (`OneiOS/kernel/patches/oneios-hosted/fairplay/OneiOSFairPlay.cpp`, 1510 lines, with kernel relay for
+    selector 21 so real `fairplayd.H2` stays resident and serves MIG natively) **plus** the SAPD Mescal signing
+    service (`tools/sapd` Rust binary + staged Apple assets) and `libhakios-mescal.dylib` injection into Weather/
+    Stocks/AMS daemons (plus weatherd LaunchEvents preservation). Fake MIG success replies or the old echo bridge
+    are not sufficient; this is a separate multi-part port.
+- Current device status: iOS bt33 running, SSH `root@192.168.7.2` alive, fairplayd helper serving stable
+  fast-fail/fake config, logs still arriving in `out/bt27b-log.txt`. Pending user verification: BLE scan list,
+  Wi‑Fi list/ASUS join/toggle/persistence, Safari launch, status-bar Wi‑Fi disconnected state (needs exact
+  symptom if still wrong). Still open beyond a single fix: speaker audio (WCD9340/LPASS ADSP driver) and
+  FairPlay/AMS (full bridge + SAPD Mescal port above).
+
+## Addendum — 2026-12-26 morning: Wi-Fi off→on -19 / firmware crash after disconnect (bt34, bt35)
+
+- User test on bt33: Wi-Fi can list, join ASUS, switch off, and switch on, but after off→on joining a
+  hotspot fails; may also disturb Bluetooth. Volume adjusts but there is still no speaker sound.
+- Root cause found in the bt33 log (and reproduced) for the off→on failure:
+  - While **connected** (WPA3 SAE/PMF), switching Wi-Fi off enters `boundary_power(false)` →
+    `station_leave()`: it set the Protected bit on the deauthentication frame and attached
+    `pairwise_key` (`frame_send()`), then sent it through ath10k's WMI management-TX path (no key /
+    hardware-encryption parameters). The WCN3990 firmware crashed immediately (`MPSS changed ...
+    wlan = 0x2`, QRTR WLFW service exits, `firmware crashed!`), ath10k entered recovery and the
+    following `key_drop()` hit `failed to install key ... -60` (3 s timeout).
+  - In the old bt33 path `station_down()`/`ath10k_stop()` additionally sent QMI WLFW_OFF, and the
+    next start returned `-19` because `lx_os_radio_powered()` depends on the firmware-ready and
+    not-crashed state; in bt34 the protected deauth alone was enough to crash firmware even with
+    `station_down()` skipped.
+- bt34 (`out/kernel.development.sweet.iosonly-bt34`, sha256
+  `f233659978ca15ca9c174599abc0c659af3ebba869334290698f405b4d48794b`,
+  `out/rec-ios18-bt34.img`, sha256
+  `dc1f88c1dd5dbaa9e040589d54f8dabdf3cf8d082b7792ba94ae59c128a05c62`):
+  - `wifi/lx/src/lx_80211.c` `boundary_power(false)` no longer calls `station_down()` (it keeps the
+    interface/firmware up; only disconnects the station and emits POWER 0). This alone made
+    off/on work when **not connected**, but a connected off still crashed firmware.
+  - Verified via a tiny signed Apple80211 ioctl tool (`/private/var/tmp/wifitest3`, same
+    SIOCGA80211/SIOCSA80211 requests as wifid): disconnected off/on cycles and scans worked, no
+    `-19`, but connected off reproduced `MPSS changed wlan=0x2` + `firmware crashed!`.
+- bt35 (`out/kernel.development.sweet.iosonly-bt35`, sha256
+  `7f335c04bf5ee7df0b51d699e67459160da0b9f53e38ee29fc3bbd6c97a71df1` (20284256 B; FAT chain grew
+  by 32 clusters / 16 KiB alignment page), `out/rec-ios18-bt35.img`, sha256
+  `f697f5664a3ed1500efc6257cbd03e1ad9212f9d4375feb63cca98a325b22e5f`) — **currently flashed and
+  booted on the phone**:
+  - `frame_send()` no longer sets the Protected bit / `hw_key` on robust management frames; the
+    deauth is sent unprotected through the WMI management-TX path (comment updated in
+    `wifi/lx/src/lx_80211.c`). `boundary_power(false)` still keeps the radio up.
+  - Tested the full connected sequence with wifitest3: join ASUS (SAE, `THE NETWORK IS JOINED`),
+    set POWER 0 (wifid briefly asserted power 1 again since the test bypasses its preference, but
+    the kernel ran `power switch 0 done: error 0`, `the network is left`, `the link, 0`, `power 0`),
+    set POWER 1 (`power switch 1 done: error 0`, `power 1`), scan, join ASUS again → joined
+    (`ASSOCIATE_RESULT` value 1). A second cycle also joined again. No `MPSS changed` at runtime,
+    no `firmware crashed!`, no `failed to power on device: -19`, no interface teardown in the
+    bt35 boot; the only remaining warning is `failed to install key ... -60` (3 s WMI
+    disable-key completion timeout, which no longer crashes firmware and join still succeeds).
+  - Device state after test: bt35 running, Wi-Fi joined to ASUS, SSH alive, log continuing in
+    `out/bt27b-log.txt`.
+- Remaining known open: speaker still silent (needs WCD9340/LPASS ADSP audio driver); FairPlay/AMS
+  needs the full OneiOS FairPlayIOKit + SAPD Mescal port; status-bar Wi-Fi disconnected state
+  still needs user confirmation of the exact symptom after bt35 testing.
+
+## Addendum — 2026-12-26 afternoon: bt36–bt38, WebKit arm64e PAC emulation, Wi-Fi status-bar fix
+
+- **WebKit JIT arm64e PAC emulation (bt36; verified on bt37).** WebKit's JIT emits arm64e PAC
+  instructions at runtime (`RETAB` at `0xd65f0fff` was the first SIGILL), while the system userland
+  is pacstripped. `osfmk/arm64/sleh.c` now has `sweet_emulate_pac()` (under `sweetarm64e=1`, EL0
+  only) covering RETAA/RETAB, PAC/AUT*, XPACI/XPACD, BRAA/BLRAA*, LDRAA/LDRAB with writeback, and
+  PACGA (same deterministic mix as `tools/renegade/pacstrip.py`). The diff was local-only during
+  the bt36/bt37 builds; it is now tracked as `xnu/patches-11215/0318-sweet-arm64e-pac-emulation.patch`
+  and matches `research/xnu-local/dxb/xnu/osfmk/arm64/sleh.c`.
+  - bt36: `out/kernel.development.sweet.iosonly-bt36` (20,284,440 B, sha256
+    `c1eb9f49032d4460de7311e71c3e1e089830613dade8596f6c3f12ba88c02a78`), `out/rec-ios18-bt36.img`
+    (sha256 `f9938f5d56c0f61f7321232c1928dae70c3a7046f711f8ed85efd8538b5c92c8`).
+  - Verified on bt37: kernel log `SWEET: emulating RETAB at pc=... instr=0xd65f0fff`, no
+    `CRASH com.apple.WebKit`; MobileSafari, WebContent, GPU and Networking extension processes all
+    stay running; Safari loads `https://cn.bing.com` fully (TLS, images, page text) with network up.
+  - bt37 network tweak: `hakios.net.c` `hakios_net_link_state_unit()` clears/sets `IFF_RUNNING`
+    with link state (measured `en0` flags `8803<UP,BROADCAST,SIMPLEX,MULTICAST>` on Wi-Fi off).
+    `out/kernel.development.sweet.iosonly-bt37` (sha256
+    `973bf3b55620519f13a0511febdb3c83509f87a3b8ff64c630bbe6c3590de9db`),
+    `out/rec-ios18-bt37.img` (sha256 `1873ab21a89d9155853f340f8ef2426eda726c480d56d700cb14cf1ca28fab1a`)
+    — **currently flashed in `recovery` and booted on the phone**.
+  - bt38 (built, **not flashed**): `hakios.net.c` `SIOCSIFFLAGS` only sets `IFF_RUNNING` for a
+    wireless interface when `IFF_UP && n->up`. `out/kernel.development.sweet.iosonly-bt38`
+    (20,300,824 B, sha256 `bc79bbecb33284629b70b5f369e70960a190643a3e7ff926dedeb65946cd157e`),
+    `out/rec-ios18-bt38.img` (sha256 `26d7dcb2fc80099141b8c736da3f13ba0849bf7070b4a4f7e5c1e56a31dbd4f2`).
+- **Wi-Fi status-bar grey icon root cause and fix (verified on bt37).**
+  - wifid's `__WiFiManagerDeviceLinkCallback` deliberately holds off the client link-up event when
+    `WiFiManager/LinkUpEventAfter4way` is enabled and the association is WPA/RSN
+    (`Hold off dispatching client link up event until 4 way completes.`). It waits for
+    `APPLE80211_M_SUPPLICANT_EVENT` from the kernel, which this port never posts, so it never logs
+    `Dispatching client link up event.` After a Wi-Fi link-down, `SBWiFiManager` misses the next
+    link-up callback and keeps its cached `signalStrength=0` (grey icon) even while Internet works.
+    Kernel log confirms the 4-way handshake itself completes (`lx: ... THE KEYS ARE GIVEN TO THE DRIVER`).
+  - Fix: standard FeatureFlags override at `/Library/Preferences/FeatureFlags/Settings.plist`
+    (`/private/var/preferences/FeatureFlags/Settings.plist`): `WiFiManager` ->
+    `LinkUpEventAfter4way` -> `Enabled=false` (repo copy:
+    `tools/raphael/WiFiManager.Settings.plist`). `_os_feature_enabled_impl()` reads the
+    `com.apple.featureflags.shm` shared memory built by `/usr/libexec/init_featureflags` from the
+    plists; `FFConfiguration stateForFeature:domain:` reads plists directly, which explained why it
+    reported disabled while `_os_feature_enabled_impl` still returned 1 until the shm was regenerated
+    (`shm_unlink("com.apple.featureflags.shm")` + `/usr/libexec/init_featureflags`). After that
+    `_os_feature_enabled_impl("WiFiManager","LinkUpEventAfter4way")=0`.
+  - With the flag disabled, UI Wi-Fi off→on→tap ASUS immediately updated the status bar from grey to
+    black/full bars (192.168.1.43, default route via 192.168.1.200), and after a full reboot
+    (rebooted to Android, then `adb reboot recovery` into bt37) the flag was still 0 at boot without
+    manual shm steps; joining ASUS from Settings produced the black Wi-Fi icon again. `Safari`
+    launched after boot also loads pages. Root cause B in the handover (kernel
+    `APPLE80211_M_SUPPLICANT_EVENT`) is unnecessary for now, though still the more upstream-correct
+    long-term fix.
+  - Phone state: bt37 running, Wi-Fi associated to ASUS, Settings Wi-Fi page open, screen unlocked;
+    deleted `/private/var/tmp/sd2` sysdiagnose directory to free ~380 MB.
+- Remaining known open: actual speaker sound (WCD9340/LPASS ADSP driver), FairPlay/AMS (full
+  OneiOS FairPlayIOKit + SAPD Mescal port), third-party browser IPA install/evaluation (Firefox iOS
+  unsigned build exists outside the repo at `/Users/chang/opencode/打包/build/FirefoxDD/Build/Products/Firefox-iphoneos/Client.app`).
+
+## Addendum — 2026-12-26 late afternoon: bt39 AMFI dyld policy for arm64 apps, Firefox installed & verified
+
+- **bt39 (flashed & running) — third-party arm64 apps can load `@rpath` frameworks.**
+  - Installed the unsigned arm64 Firefox build (`/Users/chang/opencode/打包/build/FirefoxDD/Build/Products/Firefox-iphoneos/Client.app`,
+    359 MB source / 394 MB on disk) to `/Applications/Firefox.app` (tar over SSH) and registered it
+    with `sweetuicache /Applications/Firefox.app`; registration persists across boot. (Launching while
+    SpringBoard was still on its pre-registration process returned SBSLaunchError 9; after a
+    SpringBoard respawn it returned 0, and later boots find it directly.)
+  - First launch still died in dyld (`Client-2026-12-26-142157.ips`): `Library not loaded:
+    @rpath/Dip_1DBDD420_PackageProduct.framework/Dip_1DBDD420_PackageProduct`, `Reason: tried:
+    '/usr/lib/swift/...' ... (security policy does not allow @ path expansion)`. Ad-hoc signing Client
+    with `codesign -s -` did not change it. Disassembling device `/usr/lib/dyld` showed
+    `ProcessConfig::Security` gets policy from `amfi_check_dyld_policy_self` (AMFI op 0x5a) and only
+    expands `@rpath`/`@executable_path` when bit 0 of the returned flags is set
+    (`SecurityC2` stores `w0 & 1` at ProcessConfig+0x121; `Loader::getLoader` checks it).
+  - Root cause in `bsd/kern/sweet_amfi.c`: `SWEET_AMFI_OP_DYLD_POLICY` was gated with
+    `sweet_arm64e_enabled() && sweet_proc_is_arm64e(p)`, so every arm64 third-party app (Xcode default
+    ARCHS is arm64) got `ENOPOLICY`, dyld marked it restricted and refused `@rpath` expansion. Changed
+    the condition to just `sweet_arm64e_enabled()` (grants the same
+    `AMFI_DYLD_OUTPUT_ALLOW_ALL = 0x3ff` bits to arm64 and arm64e processes), tracked as
+    `xnu/patches-11215/0319-sweet-amfi-dyld-policy-arm64.patch` (source matches
+    `research/xnu-local/dxb/xnu/bsd/kern/sweet_amfi.c`; dry-run applied cleanly to the pre-edit file).
+  - `out/kernel.development.sweet.iosonly-bt39` (20,284,440 B, sha256
+    `2aca8933d6fa98f0f1c06c266c9838cc25656f9c616e31b84aef7da496774dd8`) built with
+    `tools/xnu-local-build.sh --remake -j8`. `out/rec-ios18-bt39.img` (67,108,864 B, sha256
+    `75718678dd88247151d41c6b15c14a05662876e08c9ea0a76dd9bec3cb365146`, header name `IOSBT39`, body id
+    `549a860dee1352a0`). Because `mcopy`/mtools is not installed on this Mac, the v0 image was packed by
+    copying `/private/tmp/bt37-v0.img` (same 20,284,440 B kernel size) and overwriting the kernel
+    payload's FAT cluster chain in place; then `make-recovery-image.py --dtbo /private/tmp/dtbo.bin
+    --dtb /private/tmp/dtb.bin --name IOSBT39` on `/private/tmp/bt39-v0.img`, and
+    `avbtool add_hash_footer --partition_name recovery --partition_size 67108864 --algorithm NONE
+    --hash_algorithm sha256 --salt <sha256(body)>`; flashed `recovery` in Android bootloader and booted
+    iOS with `adb reboot recovery`.
+  - Verified on bt39: `_os_feature_enabled_impl("WiFiManager","LinkUpEventAfter4way")=0` at boot
+    (override persists across the reboot/flash), fresh boot + Settings Wi-Fi join of ASUS shows the
+    black 3-bar Wi-Fi status-bar icon, and Firefox launches/stays running (spawns WebKit WebContent),
+    shows its home page with top sites, and loads `https://baidu.com` fully (logo/search/footer
+    rendered; screenshots `/private/tmp/fx_baidu2.png`, `/private/tmp/firefox_bt39_9.png`). Tapping the
+    Google top site gives an SSL error because google.com is blocked on this network (expected).
+  - Firefox onboarding: first-run Terms of Use card works (accepting sets
+    `profile.termsOfUseAccepted=true` in `group.org.mozilla.ios.Firefox.plist`), then the OnboardingKit
+    card is a blank red screen with only Skip (Skip taps didn't register; log shows Nimbus "didn't get
+    to create, because of a nil dbPath"). Worked around with
+    `sweetprefs mobile group.org.mozilla.ios.Firefox profile.IntroViewControllerSeen int 1`; after
+    killing/relaunching Firefox it goes straight to the browser. Firefox prefs live in
+    `/private/var/mobile/Library/Preferences/org.mozilla.ios.Firefox.plist` and
+    `group.org.mozilla.ios.Firefox.plist`.
+  - Phone state: bt39 running, Wi-Fi ASUS 192.168.1.43, Firefox open on baidu.com, `/Applications/Firefox.app`
+    installed (394 MB; 411 MB free on rootfs), screen unlocked; SSH unaffected. On-device helper
+    `/private/var/tmp/sweettype` (IOHID keyboard injection) exists but HID keyboard events didn't type;
+    used `sweettouch` taps on the on-screen keyboard instead.
+- Remaining known open: actual speaker sound (WCD9340/LPASS ADSP audio driver), FairPlay/AMS (full
+  OneiOS FairPlayIOKit + SAPD Mescal port).

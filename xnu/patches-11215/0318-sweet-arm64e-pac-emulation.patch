@@ -1,0 +1,156 @@
+xnu: emulate ARMv8.3 pointer authentication instructions on SDM845 (bt36)
+
+iOS 18's arm64e userland uses PAC instructions; the system binaries are pacstripped
+offline but WebKit's JIT emits arm64e code at runtime whose thunks return with RETAB.
+handle_uncategorized() emulates them for EL0 threads when boot-arg sweetarm64e=1 is set,
+mirroring tools/renegade/pacstrip.py (all keys are no-ops; PAC/AUT keep Xd, authenticated
+branches use the plain target, LDRAA/B act as plain loads, PACGA uses the deterministic mix).
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 6cccd49..709cff6 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1121,6 +1121,127 @@ sweet_emulate_fjcvtzs(arm_saved_state_t *state, uint32_t instr)
+ 	return true;
+ }
+ 
++/*
++ * SWEET (raphael, SDM845 Kryo 385 = ARMv8.2): emulate the ARMv8.3 pointer
++ * authentication instructions that trap as undefined instructions here. The
++ * system's arm64e binaries are pacstripped offline, but WebKit's JIT generates
++ * arm64e code at runtime (its JIT thunks return with RETAB), so the WebContent
++ * process died with SIGILL/EXC_ARM_UNDEFINED (sub 0xd65f0fff) before it could
++ * run any page script. Every key is a no-op: PAC and AUT instructions leave the pointer as it is, authenticated branches use the plain target, and LDRAA/LDRAB act like
++ * the equivalent plain load (including pre-index writeback). PACGA uses the
++ * same deterministic mix as tools/renegade/pacstrip.py. Returns false for any
++ * instruction that is not handled, so the caller raises the usual SIGILL.
++ */
++static inline uint64_t
++sweet_pac_get_x(arm_saved_state64_t *ss, unsigned reg)
++{
++	switch (reg) {
++	case 29: return ss->fp;
++	case 30: return ss->lr;
++	case 31: return ss->sp;
++	default: return (reg < 29) ? ss->x[reg] : 0;
++	}
++}
++
++static inline void
++sweet_pac_set_x(arm_saved_state64_t *ss, unsigned reg, uint64_t val)
++{
++	switch (reg) {
++	case 29: ss->fp = val; break;
++	case 30: ss->lr = val; break;
++	case 31: ss->sp = val; break;
++	default: if (reg < 29) ss->x[reg] = val; break;
++	}
++}
++
++static inline uint64_t
++sweet_pac_ror(uint64_t v, unsigned n)
++{
++	return (v >> n) | (v << (64 - n));
++}
++
++static bool
++sweet_emulate_pac(arm_saved_state_t *state, uint32_t instr)
++{
++	static uint32_t sweet_pac_logged = 0;
++	arm_saved_state64_t *ss = saved_state64(state);
++	uint64_t pc = ss->pc;
++	const char *what = NULL;
++
++	/* RETAA / RETAB: the LR was never signed (PACIBSP etc. are HINT NOPs). */
++	if (instr == 0xd65f0bffu || instr == 0xd65f0fffu) {
++		ss->pc = ss->lr;
++		what = (instr & 0x400u) ? "RETAB" : "RETAA";
++	} else if ((instr & 0xffffc000u) == 0xdac10000u) {
++		/* PACIA/B/DA/DB, AUTIA/B/DA/DB (including the Z forms): leave Xd alone. */
++		ss->pc = pc + 4;
++		what = "PAC/AUT";
++	} else if ((instr & 0xfffffbe0u) == 0xdac143e0u) {
++		/* XPACI / XPACD: no authentication bits to strip. */
++		ss->pc = pc + 4;
++		what = (instr & 0x400u) ? "XPACD" : "XPACI";
++	} else if ((instr & 0xfefff800u) == 0xd61f0800u ||
++	    (instr & 0xfefff800u) == 0xd63f0800u) {
++		/* BRAA/B/AAZ/ABZ and BLRAA/B/AAZ/ABZ: branch to the plain Xn. */
++		const bool link = (instr & 0xd63f0800u) == 0xd63f0800u;
++		const unsigned rn = (instr >> 5) & 0x1fu;
++		uint64_t target = (rn == 31) ? 0 : sweet_pac_get_x(ss, rn);
++		if (link) {
++			ss->lr = pc + 4;
++		}
++		ss->pc = target;
++		what = link ? "BLRA*" : "BRA*";
++	} else if ((instr & 0xff200400u) == 0xf8200400u) {
++		/* LDRAA / LDRAB Xt, [Xn, #simm] [!] */
++		const unsigned rt = instr & 0x1fu;
++		const unsigned rn = (instr >> 5) & 0x1fu;
++		const uint32_t imm9 = (instr >> 12) & 0x1ffu;
++		const bool wb = (instr >> 11) & 1u;
++		const bool neg = (instr >> 22) & 1u;
++		const int64_t simm = neg ? (((int64_t)imm9 - 512) * 8) : ((int64_t)imm9 * 8);
++		const uint64_t base = (rn == 31) ? ss->sp : ss->x[rn];
++		const uint64_t addr = base + (uint64_t)simm;
++		uint64_t val = 0;
++		if (COPYIN(addr, (char *)&val, sizeof(val)) != 0) {
++			/* Mirror the data abort the undecoded load would have taken. */
++			mach_exception_data_type_t codes[2] = { KERN_INVALID_ADDRESS, addr };
++			exception_triage(EXC_BAD_ACCESS, codes, 2);
++			__builtin_unreachable();
++		}
++		if (rt != 31) {
++			sweet_pac_set_x(ss, rt, val);
++		}
++		if (wb) {
++			sweet_pac_set_x(ss, rn, addr);
++		}
++		ss->pc = pc + 4;
++		what = "LDRAA";
++	} else if ((instr & 0xffe0fc00u) == 0x9ac03000u) {
++		/* PACGA Xd, Xn, Xm: deterministic mix, as libpas/pacstrip do. */
++		const unsigned rd = instr & 0x1fu;
++		const unsigned rn = (instr >> 5) & 0x1fu;
++		const unsigned rm = (instr >> 16) & 0x1fu;
++		uint64_t vn = sweet_pac_get_x(ss, rn);
++		uint64_t res = vn;
++		if (rm != 31) {
++			res = vn ^ sweet_pac_ror(sweet_pac_get_x(ss, rm), 13);
++		}
++		if (rd != 31) {
++			sweet_pac_set_x(ss, rd, res);
++		}
++		ss->pc = pc + 4;
++		what = "PACGA";
++	} else {
++		return false;
++	}
++
++	if (os_atomic_inc_orig(&sweet_pac_logged, relaxed) < 16) {
++		printf("SWEET: emulating %s at pc=0x%llx instr=0x%08x (first uses)\n",
++		    what, (unsigned long long)pc, instr);
++	}
++	return true;
++}
++
+ /*
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+@@ -1206,6 +1327,15 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		return;
+ 	}
+ 
++	/*
++	 * sweetarm64e=1: ARMv8.3 pointer authentication instructions (emitted by
++	 * WebKit's JIT for arm64e processes) are undefined on this CPU; emulate them.
++	 */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    sweet_arm64e_enabled() && sweet_emulate_pac(state, instr)) {
++		return;
++	}
++
+ 	/*
+ 	 * Check for GDB breakpoint via illegal opcode.
+ 	 */

@@ -4174,9 +4174,16 @@ icnss_power(bool on)
 	uint32_t addresses[15], values[15];
 	unsigned count = 0;
 	bool clock_done = true;
+	uint32_t bt_uses_rails = 0;
 	if (!on && icnss_qdss_touched) {
 		clock_done = mailbox_send("{class: clock, res: qdss, val: 0}");
 		if (clock_done) icnss_qdss_touched = false;
+	}
+	if (!on && PE_parse_boot_argn("sweetbt", &bt_uses_rails, sizeof(bt_uses_rails)) && bt_uses_rails != 0) {
+		/* raphael's Bluetooth (WCN3990) shares ldoa7 / ldoc2 / ldoc11 with the Wi-Fi radio: turning them
+		 * off when the Wi-Fi stage ends would cut Bluetooth's power (the controller goes silent). */
+		printf("wifi: ICNSS rails left on (Bluetooth keeps them on)\n");
+		return clock_done;
 	}
 	if (!on && !icnss_rails_touched) return clock_done;
 	for (unsigned i = 0; i < 5; i++) {
@@ -5325,12 +5332,40 @@ hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, u
 		 * network name and passphrase from wifi_ssid=/wifi_psk= boot arguments.
 		 * (The production path remains the root-volume file.)
 		 */
-		char ssid_arg[33] = "", psk_arg[64] = "";
-		if (PE_parse_boot_arg_str("wifi_ssid", ssid_arg, (int)sizeof(ssid_arg) - 1) &&
-		    PE_parse_boot_arg_str("wifi_psk", psk_arg, (int)sizeof(psk_arg) - 1)) {
-			size_t sl = strlen(ssid_arg), pl = strlen(psk_arg);
-			if (sl >= 1 && sl <= *name_length && pl >= 8 && pl <= *passphrase_length) {
+		char ssid_arg[33] = "", ssid_hex[65] = "", psk_arg[64] = "";
+		size_t sl = 0;
+		bool have_ssid = false;
+		if (PE_parse_boot_arg_str("wifi_ssid_hex", ssid_hex, (int)sizeof(ssid_hex) - 1)) {
+			/* The loader keeps boot args ASCII, so a UTF-8 SSID is given as hex. */
+			size_t hl = strlen(ssid_hex);
+			if (hl >= 2 && (hl & 1) == 0 && hl / 2 <= *name_length) {
+				unsigned ok = 1;
+				for (size_t i = 0; i < hl; i += 2) {
+					unsigned hi = (unsigned char)ssid_hex[i], lo = (unsigned char)ssid_hex[i + 1];
+					unsigned hv = hi >= '0' && hi <= '9' ? hi - '0' : (hi | 32) >= 'a' && (hi | 32) <= 'f' ? (hi | 32) - 'a' + 10 : 99;
+					unsigned lv = lo >= '0' && lo <= '9' ? lo - '0' : (lo | 32) >= 'a' && (lo | 32) <= 'f' ? (lo | 32) - 'a' + 10 : 99;
+					if (hv > 15 || lv > 15) {
+						ok = 0;
+						break;
+					}
+					name[sl++] = (uint8_t)((hv << 4) | lv);
+				}
+				if (ok && sl >= 1) {
+					have_ssid = true;
+				}
+				sl = ok ? sl : 0;
+			}
+		}
+		if (!have_ssid && PE_parse_boot_arg_str("wifi_ssid", ssid_arg, (int)sizeof(ssid_arg) - 1)) {
+			sl = strlen(ssid_arg);
+			if (sl >= 1 && sl <= *name_length) {
 				memcpy(name, ssid_arg, sl);
+				have_ssid = true;
+			}
+		}
+		if (have_ssid && PE_parse_boot_arg_str("wifi_psk", psk_arg, (int)sizeof(psk_arg) - 1)) {
+			size_t pl = strlen(psk_arg);
+			if (pl >= 8 && pl <= *passphrase_length) {
 				memcpy(passphrase, psk_arg, pl);
 				*name_length = (unsigned)sl;
 				*passphrase_length = (unsigned)pl;

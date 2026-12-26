@@ -1,0 +1,91 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -488,6 +488,37 @@
+  * in the same fashion as the stack_guard and malloc_entropy keys.
+  */
+ #define EXECUTABLE_KEY "executable_path="
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/* Boot-arg sweetfpinject=1 adds a helper dylib to the environment of FairPlay and Safari. */
++static const char *
++sweet_inject_env(struct image_params *imgp)
++{
++	static bool parsed;
++	static bool enabled;
++
++	if (!parsed) {
++		int value = 0;
++		enabled = PE_parse_boot_argn("sweetfpinject", &value, sizeof(value)) && value != 0;
++		parsed = true;
++	}
++	if (!enabled || imgp == NULL || imgp->ip_strings == NULL) {
++		return NULL;
++	}
++	const char *leaf = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	const char *slash = strrchr(leaf, '/');
++	if (slash != NULL) {
++		leaf = slash + 1;
++	}
++	if (strcmp(leaf, "fairplayd.H2") == 0) {
++		return "DYLD_INSERT_LIBRARIES=/usr/lib/libfairplay-helper.dylib";
++	}
++	if (strcmp(leaf, "MobileSafari") == 0) {
++		return "DYLD_INSERT_LIBRARIES=/usr/lib/libsafari-helper.dylib";
++	}
++	return NULL;
++}
++#endif
+ 
+ /*
+  * exec_save_path
+@@ -1642,6 +1673,19 @@
+ 		OSBitOrAtomic(P_TRANSLATED, &p->p_flag);
+ 	} else if (p->p_flag & P_TRANSLATED) {
+ 		OSBitAndAtomic(~P_TRANSLATED, &p->p_flag);
++	}
++#endif
++
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (sweet_inject_env(imgp) != NULL) {
++		const char *leaf = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		const char *slash = strrchr(leaf, '/');
++		if (slash != NULL) {
++			leaf = slash + 1;
++		}
++		imgp->ip_csflags &= ~CS_RESTRICT;
++		imgp->ip_csflags |= CS_GET_TASK_ALLOW;
++		printf("SWEET INJECT: helper exec flags %#x for %s\n", imgp->ip_csflags, leaf);
+ 	}
+ #endif
+ 
+@@ -6091,6 +6135,30 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	{
++		const char *sweet_env = sweet_inject_env(imgp);
++		if (sweet_env != NULL) {
++			const char *leaf = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++			const char *slash = strrchr(leaf, '/');
++			if (slash != NULL) {
++				leaf = slash + 1;
++			}
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(sweet_env), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size; /* to hold envv[] entry */
++			imgp->ip_envc++;
++			printf("SWEET INJECT: %s into %s\n", sweet_env, leaf);
++		}
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;

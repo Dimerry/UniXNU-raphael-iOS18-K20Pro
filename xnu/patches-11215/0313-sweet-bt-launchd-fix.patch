@@ -1,0 +1,80 @@
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -419,6 +419,69 @@
+  * editing the partition from a recovery. One-shot: drop the boot-arg after.
+  */
+ extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
++
++/*
++ * SWEET: boot-arg sweetbtlaunchd=1 rewrites launchd's disabled lists without the Bluetooth jobs
++ * (bluetoothd, bluetoothuserd, BluetoothUIService). tools/ios-standby-tune.sh had disabled them
++ * while Bluetooth had no transport, which leaves the Settings switch grey even now that the
++ * transport exists. The other disabled services stay disabled (same list as the script).
++ */
++static void
++sweet_bt_launchd_fix(void)
++{
++	static const char *const paths[] = {
++		"/private/var/db/com.apple.xpc.launchd/disabled.plist",
++		"/private/var/db/com.apple.xpc.launchd/disabled.501.plist",
++	};
++	static const char *const keep[] = {
++		"com.apple.corespeechd", "com.apple.siriactionsd",
++		"com.apple.speechmodeltrainingd", "com.apple.siri.acousticsignature", "com.apple.wifip2pd",
++		"com.apple.FileProvider", "com.apple.spaceattributiond", "com.apple.WebBookmarks.webbookmarksd",
++		"com.apple.MTLAssetUpgraderD", "com.apple.modelmanagerd", "com.apple.mobile.NRDUpdated",
++		"com.apple.accessibility.axassetsd", "com.apple.healthd", "com.apple.parsecd",
++		"com.apple.analyticsagent", "com.apple.inputanalyticsd", "com.apple.PerfPowerServices",
++		"com.apple.nsurlsessiond", "com.apple.cloudd", "com.apple.appstored", "com.apple.itunesstored",
++		"com.apple.itunescloudd", "com.apple.storekitd", "com.apple.appstorecomponentsd",
++	};
++	uint32_t on = 0;
++	char *buf;
++	size_t len = 0;
++	vfs_context_t ctx = vfs_context_kernel();
++
++	if (!PE_parse_boot_argn("sweetbtlaunchd", &on, sizeof(on)) || on != 1) {
++		return;
++	}
++	buf = kalloc_data(8192, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return;
++	}
++	len += (size_t)snprintf(buf + len, 8192 - len,
++	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
++	    "<plist version=\"1.0\">\n<dict>\n");
++	for (unsigned i = 0; i < sizeof(keep) / sizeof(keep[0]); i++) {
++		len += (size_t)snprintf(buf + len, 8192 - len, "\t<key>%s</key>\n\t<true/>\n", keep[i]);
++	}
++	len += (size_t)snprintf(buf + len, 8192 - len, "</dict>\n</plist>\n");
++	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
++		vnode_t vp = NULLVP;
++		struct vnode_attr va;
++		int resid = 0;
++		int err = vnode_lookup(paths[i], 0, &vp, ctx);
++		if (err != 0 || vp == NULLVP) {
++			printf("SWEET BT: launchd fix: %s not found (%d)\n", paths[i], err);
++			continue;
++		}
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_data_size, 0);
++		(void)vnode_setattr(vp, &va, ctx);
++		err = vn_rdwr(UIO_WRITE, vp, buf, (int)len, 0, UIO_SYSSPACE, IO_NODELOCKED | IO_UNIT,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		printf("SWEET BT: launchd fix: rewrote %s (%zu bytes): err %d resid %d\n", paths[i], len, err, resid);
++		vnode_put(vp);
++	}
++	kfree_data(buf, 8192);
++}
+ 
+ static void
+ sweet_ls_reset(void)
+@@ -1099,6 +1162,7 @@
+ 	bsd_init_kprintf("calling siginit\n");
+ 	siginit(kernproc);
+ 
++	sweet_bt_launchd_fix();
+ 	sweet_ls_reset();
+ 
+ 	bsd_init_kprintf("calling bsd_utaskbootstrap\n");

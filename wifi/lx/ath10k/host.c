@@ -247,8 +247,16 @@ int lx_start(void)
 	if (!ar->hw->wiphy->bands[NL80211_BAND_2GHZ]) error = ENODEV;
 	else ready = true;
 	if (!error && lx_os_option("wifi_scan")) error = lx_station_scan();
-	if (!error && lx_os_option("wifi_join")) error = lx_station_join();
-	if (!error && lx_os_option("wifi_keep")) error = lx_station_offer();
+	if (!error && !lx_os_option("wifi_station") && lx_os_option("wifi_join")) {
+		int join_error = lx_station_join();
+		if (join_error != 0) {
+			/* A boot-time network that is not there must not take the radio down:
+			 * the system's own Wi-Fi (wifid, Settings) takes over the offered station. */
+			lx_tell("lx: the boot-time network was not joined (%d); leaving the radio up for the system\n", join_error);
+			if (!lx_os_option("wifi_keep")) error = join_error;
+		}
+	}
+	if (!error && (lx_os_option("wifi_station") || lx_os_option("wifi_keep"))) error = lx_station_offer();
 	if (error) {
 		/*
 		 * Leaving the radio half-started keeps driver registered, and the next

@@ -234,8 +234,9 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		break;
 	case SIOCSIFFLAGS:
-		/* running whenever it is up: the link is there or it is not, nothing is switched on */
-		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		/* A radio is running only while its link is up; keeping RUNNING set while unassociated
+		 * makes Network.framework keep Wi-Fi primary, so SBWiFiManager never sees the next link-up. */
+		ifnet_set_flags(ifp, ((ifnet_flags(ifp) & IFF_UP) && (!n->link->wireless || n->up)) ? IFF_RUNNING : 0, IFF_RUNNING);
 		break;
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:
@@ -300,6 +301,10 @@ hakios_net_link_state_unit(unsigned unit, bool up)
 		return;
 	}
 	n->up = up;
+	/* Network.framework's primary path tracks IFF_RUNNING: a radio that loses association
+	 * without clearing it leaves NWSystemPathMonitor's isWiFiPrimary stale, so SpringBoard's
+	 * SBWiFiManager misses the next link-up and keeps the Wi-Fi status icon dimmed. */
+	ifnet_set_flags(n->ifp, (up && (ifnet_flags(n->ifp) & IFF_UP)) ? IFF_RUNNING : 0, IFF_RUNNING);
 	printf("net: en%u's link (%s) is %s\n", n->unit, n->link->name, up ? "up" : "down");
 	net_link_event(n->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }

@@ -112,6 +112,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				kfree_data(state, sizeof(*state));
 			}
 			error = ops->power(power_on);
+			printf("apple80211: power switch %d done: error %d\n", power_on, error);
 			if (!power_on && was_joined) {
 				hakios_apple80211_event(HAKIOS_STA_LINK, 0);
 			}
@@ -193,10 +194,16 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	channel_count = ops->channels(channels, CHANNELS_MOST);
 	lck_mtx_lock(&sta_lock);
 	sta_ops = ops;
-	sta_on = true;
+	/* Keep the power state asked for before the station existed (saved Wi-Fi off stays off). */
+	bool on = sta_on;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
-	hakios_apple80211_event(HAKIOS_STA_POWER, 1);
+	if (on) {
+		hakios_apple80211_event(HAKIOS_STA_POWER, 1);
+	} else {
+		hakios_apple80211_event(HAKIOS_STA_DRIVER, 1);
+		hakios_apple80211_event(HAKIOS_STA_POWER, 0);
+	}
 }
 
 void
@@ -216,7 +223,7 @@ hakios_sta_present(void)
 bool
 hakios_sta_powered(void)
 {
-	return sta_ops != NULL && sta_on;
+	return sta_on;
 }
 
 bool
@@ -234,16 +241,19 @@ int
 hakios_sta_ask_power(bool on)
 {
 	lck_mtx_lock(&sta_lock);
-	if (sta_ops == NULL) {
-		lck_mtx_unlock(&sta_lock);
-		return ENXIO;
-	}
+	printf("apple80211: power asked %d (sta_on %d, ops %d)\n", on, sta_on, sta_ops != NULL);
 	/* wifid repeats "power on" every time it sees a power event; do not bounce the radio/events for no change */
 	if (sta_on == on) {
 		lck_mtx_unlock(&sta_lock);
 		return 0;
 	}
 	sta_on = on;
+	if (sta_ops == NULL) {
+		/* The radio is still being brought up: remember what wifid asked for and apply it at attach. */
+		asked_power = false;
+		lck_mtx_unlock(&sta_lock);
+		return 0;
+	}
 	asked_power = true;
 	asked_power_on = on;
 	if (!on) {
