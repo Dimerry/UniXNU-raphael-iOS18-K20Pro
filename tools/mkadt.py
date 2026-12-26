@@ -6,7 +6,8 @@ address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu
 """
 import hashlib, os, struct, sys
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(_HERE, '..', 'scripts'))
 import adt  # noqa: E402
 
 # Kernel-managed RAM: above every Qualcomm XPU carve-out (see NOTES.md)
@@ -95,22 +96,35 @@ BOARDS = {
 
 BOOT_MANIFEST_HASH = hashlib.sha384(b'sweet boot manifest').digest()
 
-# The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
-# derives product type, device class, home-button-less UI, artwork etc. from
-# the root identity and /product of the real D22AP device tree. That tree is
-# an Apple artifact (kept out of git): extract it from the IPSW with
-#   tools/remotezip.py URL DeviceTree.d22ap.im4p DIR
-#   ipsw img4 im4p extract DIR/Firmware/all_flash/DeviceTree.d22ap.im4p -o d22ap.adt
-D22AP_ADT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ipsw-x/d22ap.adt')
+# The iOS 18.7.8 userland is iPhone11,8 (iPhone XR / N841AP). MobileGestalt
+# derives product type, device class, display artwork and even Settings row
+# icons from the root identity and /product of the real N841AP device tree;
+# this tree is an Apple artifact (kept out of git), extracted from the public
+# 18.7.8 IPSW:
+#   tools/remotezip.py URL "=Firmware/all_flash/DeviceTree.n841ap.im4p" DIR
+# (unwrap IM4P, lzfse-decompress -> research/ipsw-18/n841ap.adt).
+# The older iPhone X (iPhone10,3 / D22AP) tree is kept for the iOS 16 root.
+D22AP_ADT = os.path.join(_HERE, '../research/ipsw-x/d22ap.adt')
+N841AP_ADT = os.environ.get('UNIXNU_N841AP_ADT',
+                            os.path.join(_HERE, '../research/ipsw-18/n841ap.adt'))
 
 # --identity: which real iPhone the ADT claims to be (root compatible/model = hw.model/hw.machine, /product
-# from that device's own tree). d22ap = iPhone X, the iOS 16/18 images. n104ap = iPhone 11 (A13), the oldest
-# identity iOS 26 supports (docs/IOS26_FEASIBILITY.md); its tree comes from the 26.7.1 OTA:
+# from that device's own tree). d22ap = iPhone X, the iOS 16 images (unsupported on iOS 18, and its 3x/2436
+# artwork does not match the N841-thinned iOS 18 asset catalogs). n841ap = iPhone XR, the iOS 18.7.8 userland.
+# n104ap = iPhone 11 (A13), the oldest identity iOS 26 supports (docs/IOS26_FEASIBILITY.md); its tree comes
+# from the 26.7.1 OTA:
 #   ipsw extract -r --dtree -o DIR <OTA URL>; ipsw img4 im4p extract DIR/.../DeviceTree.n104ap.im4p -o n104ap.adt
+# model-number/serial-number/regulatory-model-number are what iBoot would copy from syscfg into the root
+# node; the userland (MobileGestalt / Settings > About) shows them. Values are synthetic but plausible.
 IDENTITIES = {
-    'd22ap': dict(target='D22AP', machine='iPhone10,3', target_type='D22', adt=D22AP_ADT),
+    'd22ap': dict(target='D22AP', machine='iPhone10,3', target_type='D22', adt=D22AP_ADT,
+                  chip_id=0x8015, display_scale=3, points=(375, 812)),
+    'n841ap': dict(target='N841AP', machine='iPhone11,8', target_type='N841', adt=N841AP_ADT,
+                   chip_id=0x8020, display_scale=2, points=(414, 896),
+                   model_number='MT132CH/A', serial_number='C02XR0P1JYVX',
+                   regulatory_model_number='A2108'),
     'n104ap': dict(target='N104AP', machine='iPhone12,1', target_type='N104',
-                   adt=os.path.join(os.path.dirname(os.path.abspath(__file__)), '../research/ios26/n104ap.adt')),
+                   adt=os.path.join(_HERE, '../research/ios26/n104ap.adt')),
 }
 
 
@@ -173,9 +187,13 @@ def bluetooth_node(ph, mac=BT_MAC):
     ])
 
 
-def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, points=(375, 812), lowpool=None,
+def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=None, points=None, lowpool=None,
           identity='d22ap'):
     ident = IDENTITIES[identity]
+    if display_scale is None:
+        display_scale = ident.get('display_scale', 3)
+    if points is None:
+        points = ident.get('points', (375, 812))
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     b = BOARDS[board]
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
@@ -228,7 +246,7 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
         # migrates on every boot. Synthetic ECID (not the phone's); chip-id
         # of the A11 that the iPhone X userland expects.
         ('unique-chip-id', struct.pack('<Q', SWEET_ECID)),
-        ('chip-id', u32(0x8015)),
+        ('chip-id', u32(ident.get('chip_id', 0x8015))),
         # Security status as on a dev-fused, undemoted board (tuple 0,0,1,1):
         # MobileGestalt reads these from /chosen, and mobileactivationd's
         # DeviceType then takes its native "Hactivation" branch (state
@@ -292,8 +310,7 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
         ('ranges', u64(0, SOC_BASE, 0x100000000 - SOC_BASE)),
-    ], [gic] + ([bluetooth_node(ph, dict(b.get('chosen_extra', ())).get('mac-address-bluetooth0', BT_MAC))]
-           if b.get('bluetooth') and not qemu else []) + [
+    ], [gic] + [
         # No hardware: watchdogd checks IODeviceTree:/arm-io/wdt for no-pmu and
         # otherwise crashes trying to set the PMU boot stage (customer builds
         # ignore the -wdt_no_pmu boot-arg).
@@ -314,7 +331,16 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
             # a red "rdar:45025538" banner instead; 414x896 @2x is a real one.
             ('canvas-width', u32(points[0] * display_scale)),
             ('canvas-height', u32(points[1] * display_scale)),
-        ] + ([('sweet-lowpool', u64(lp_base, lp_size))] if lowpool is not None else []))])
+        ] + ([('sweet-lowpool', u64(lp_base, lp_size))] if lowpool is not None else []))] + [
+        # wifid's launchd job is _LimitLoadToDeviceTree = ["wlan", "marconi-wifi"];
+        # without this node it never starts automatically (docs/DUALBOOT-STATUS-20261119.md).
+        # Like the real ADT node it carries no AAPL,phandle.
+        node('wlan', [
+            ('device_type', cstr('wlan')),
+            ('compatible', cstr('marconi-wifi') + cstr('wlan-pcie-uart,bcm4357')),
+            ('local-mac-address', dict(b.get('chosen_extra', ())).get('mac-address-wifi0', b'\x02\x00\x5e\x77\xe0\x02')),
+        ])] + ([bluetooth_node(ph, dict(b.get('chosen_extra', ())).get('mac-address-bluetooth0', BT_MAC))]
+                if b.get('bluetooth') and not qemu else []))
 
     fbcon = node('sweet-fbcon', [
         ph(),
@@ -356,8 +382,11 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
     product = [node('product', [ph()] + product_props)] if product_props else []
 
     # Identity of the iPhone whose userland runs here: compatible[0] is
-    # hw.model/hw.target (D22AP / N104AP), model is hw.machine/hw.product
-    # (iPhone10,3 / iPhone12,1). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    # hw.model/hw.target (D22AP / N841AP / N104AP), model is hw.machine/hw.product
+    # (iPhone10,3 / iPhone11,8 / iPhone12,1). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
+    ident_props = [(k, cstr(ident[k.replace('-', '_')])) for k in
+                   ('model-number', 'serial-number', 'regulatory-model-number')
+                   if ident.get(k.replace('-', '_'))]
     return node('device-tree', [
         ph(),
         ('compatible', cstr(ident['target']) + cstr(ident['machine']) + b''.join(cstr(c) for c in b['compat']) + cstr('AppleARM')),
@@ -365,6 +394,7 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
         ('target-type', cstr(ident['target_type'])),
         ('target-sub-type', cstr(ident['target'])),
         ('manufacturer', cstr('Apple Inc.')),
+    ] + ident_props + [
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
     ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]))
@@ -372,8 +402,8 @@ def build(seed=None, qemu=False, highmem=False, board='sweet', display_scale=3, 
 
 if __name__ == '__main__':
     board = sys.argv[sys.argv.index('--board') + 1] if '--board' in sys.argv else 'sweet'
-    scale = int(sys.argv[sys.argv.index('--display-scale') + 1]) if '--display-scale' in sys.argv else 3
-    points = tuple(int(v) for v in sys.argv[sys.argv.index('--points') + 1].split('x')) if '--points' in sys.argv else (375, 812)
+    scale = int(sys.argv[sys.argv.index('--display-scale') + 1]) if '--display-scale' in sys.argv else None
+    points = tuple(int(v) for v in sys.argv[sys.argv.index('--points') + 1].split('x')) if '--points' in sys.argv else None
     lowpool = parse_lowpool(sys.argv[sys.argv.index('--lowpool') + 1]) if '--lowpool' in sys.argv else None
     identity = sys.argv[sys.argv.index('--identity') + 1] if '--identity' in sys.argv else 'd22ap'
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board, display_scale=scale, points=points,
