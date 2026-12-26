@@ -16,7 +16,7 @@ set -eu
 [ $# -eq 4 ] || { echo "usage: $0 BASE.img KERNEL ADT OUT.img" >&2; exit 2; }
 BASE=$1 KERNEL=$2 ADT=$3 OUT=$4
 command -v mcopy >/dev/null || { echo "$0: needs mtools (apt install mtools)" >&2; exit 1; }
-DEFAULT_ARGS="debug=0xc serial=3 cpus=8 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetfb_hz=30 sweetusb=2 sweetarm64e=1 launchd_disable_all_timeouts=1 sweetlog=0"
+DEFAULT_ARGS="debug=0xc serial=3 cpus=8 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetfb_hz=30 sweetusb=2 sweetarm64e=1 launchd_disable_all_timeouts=1 sweetlog=0 owner-dataprotect=1"
 ARGS=${CMDLINE:-$DEFAULT_ARGS}
 if [ "${RAPHAEL_RW:-0}" = 1 ]; then ARGS="$ARGS ufsrw=1 rootrw=1"; fi
 case " $ARGS " in *" sweetlog=1 "*) echo "$0: refusing sweetlog=1 (writes userdata)" >&2; exit 1;; esac

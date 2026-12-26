@@ -61,7 +61,7 @@ gitignore 的 `out/` 中）上验证：
 | 路径 | 内容 |
 | --- | --- |
 | `.github/workflows/` | 旧的工作流定义（内核、固件、root 镜像、镜像站）。已关闭 push 自动构建；内核在本地构建 |
-| `xnu/patches-11215/` | Heartwood 补丁系列：上游 Bergamota 0001–0259；raphael 0260–0306（板级/按键/触控、A640 GPU、RTC/电池、显示/scanout、cpufreq）；0302 geoblock，0303 usbctl；0310 Wi-Fi DHCP/链路，0311–0313/0317 蓝牙 WCN3990，0314 辅助注入，0315 Wi-Fi 首选路由，0318 arm64e PAC 模拟，0319 AMFI dyld 策略，0320 TFA9874 音频 |
+| `xnu/patches-11215/` | Heartwood 补丁系列：上游 Bergamota 0001–0259；raphael 0260–0306（板级/按键/触控、A640 GPU、RTC/电池、显示/scanout、cpufreq）；0302 geoblock，0303 usbctl；0310 Wi-Fi DHCP/链路，0311–0313/0317 蓝牙 WCN3990，0314 辅助注入，0315 Wi-Fi 首选路由，0318 arm64e PAC 模拟，0319 AMFI dyld 策略，0320 TFA9874 音频，0321–0323 音频 host clock/work interval/RT quantum，0324 owner-dataprotect（模拟 data-protection class，测试壁纸/PosterBoard），0325 定点微秒计时修正（19.2 MHz 定时器），0326 SweetSurface 1D 大宽度（16 MiB） |
 | `xnu/gpu-abi/` | 内核/用户空间 GPU 接口头文件（SweetAdreno 用户客户端） |
 | `wifi/lx/` | 由 `tools/mk-ath10k.py` 编译进 `ath10k.o` 的 LinuxKPI + Linux ath10k + FreeBSD 兼容源码 |
 | `xnu/patches-11215/hakios.*` | Wi-Fi 胶水层：Apple80211 用户客户端、station 边界、网络接口、QMI/QRTR、ath10k LinuxKPI OS 层 |

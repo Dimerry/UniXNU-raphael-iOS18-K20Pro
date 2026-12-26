@@ -1,0 +1,14 @@
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -468,7 +468,10 @@
+ 	*secs = t64 = abstime / rtclock_sec_divisor;
+ 	abstime -= (t64 * rtclock_sec_divisor);
+ 
+-	*microsecs = (uint32_t)(abstime / rtclock_usec_divisor);
++	/* raphael's architectural timer runs at a fractional-MHz clock (19.2 MHz).
++	 * Dividing frequency by 1 MHz first truncates it and makes microuptime move
++	 * backwards at each second boundary; scale the bounded remainder instead. */
++	*microsecs = (uint32_t)(abstime * USEC_PER_SEC / rtclock_sec_divisor);
+ }
+ 
+ void

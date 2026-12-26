@@ -1,0 +1,62 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -79,6 +79,7 @@
+ #define SWEET_SURFACE_RESULT_SIZE       0xc68   /* iOS 18: 0x88 header + 20 planes * 0x98 */
+ #define SWEET_SURFACE_MAX_ID            4096
+ #define SWEET_SURFACE_MAX_DIM           16384
++#define SWEET_SURFACE_MAX_1D_WIDTH      (16u << 20)
+ #define SWEET_SURFACE_MAX_ALLOC         (256u << 20)
+ #define SWEET_SURFACE_MAX_PROPS         (64u << 10)
+ #define SWEET_SURFACE_ROW_ALIGN         64
+@@ -659,6 +660,15 @@
+ sweet_div_up(uint32_t a, uint32_t b)
+ {
+ 	return b > 1 ? (a + b - 1) / b : a;
++}
++
++static inline bool
++sweet_surface_dimensions_valid(uint32_t width, uint32_t height, uint32_t eh)
++{
++	if (height == 1u && eh == 1u) {
++		return width <= SWEET_SURFACE_MAX_1D_WIDTH;
++	}
++	return width <= SWEET_SURFACE_MAX_DIM && height <= SWEET_SURFACE_MAX_DIM;
+ }
+ 
+ static uint32_t
+@@ -682,13 +692,17 @@
+ 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
+ 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
+ 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
+-	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
+-	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
++	if (s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0 ||
++	    !sweet_surface_dimensions_valid(s->width, s->height, s->elementHeight)) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t minRow = (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement;
++	if (minRow > SWEET_SURFACE_MAX_ALLOC - SWEET_SURFACE_ROW_ALIGN) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow",
+ 	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
+-	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
++	if (s->bytesPerRow < minRow) {
+ 		return kIOReturnBadArgument;
+ 	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+@@ -711,8 +725,12 @@
+ 			p->bytesPerElement = (uint16_t)sweet_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
+ 			p->elementWidth = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
+ 			p->elementHeight = (uint8_t)sweet_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
+-			if (p->width > SWEET_SURFACE_MAX_DIM || p->height > SWEET_SURFACE_MAX_DIM ||
+-			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
++			if (p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0 ||
++			    !sweet_surface_dimensions_valid(p->width, p->height, p->elementHeight)) {
++				return kIOReturnBadArgument;
++			}
++			uint64_t planeMinRow = (uint64_t)sweet_div_up(p->width, p->elementWidth) * p->bytesPerElement;
++			if (planeMinRow > SWEET_SURFACE_MAX_ALLOC - SWEET_SURFACE_ROW_ALIGN) {
+ 				return kIOReturnBadArgument;
+ 			}
+ 			p->bytesPerRow = sweet_dict_u32(pd, "IOSurfacePlaneBytesPerRow",

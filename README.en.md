@@ -64,7 +64,7 @@ branch [`ios16-sweet`](https://github.com/jackyhowh/UniXNU-raphael/tree/ios16-sw
 | Path | What |
 | --- | --- |
 | `.github/workflows/` | Legacy workflow definitions (kernel, firmware, root image, mirrors). Automatic push builds are disabled; kernel work is built locally |
-| `xnu/patches-11215/` | Heartwood patch series: upstream Bergamota 0001–0259; raphael 0260–0306 (board/keys/touch, A640 GPU, RTC/battery, display/scanout, cpufreq); 0302 geoblock, 0303 usbctl; 0310 Wi-Fi DHCP/link, 0311–0313/0317 Bluetooth WCN3990, 0314 helper inject, 0315 Wi-Fi preferred route, 0318 arm64e PAC emulation, 0319 AMFI dyld policy, 0320 TFA9874 audio |
+| `xnu/patches-11215/` | Heartwood patch series: upstream Bergamota 0001–0259; raphael 0260–0306 (board/keys/touch, A640 GPU, RTC/battery, display/scanout, cpufreq); 0302 geoblock, 0303 usbctl; 0310 Wi-Fi DHCP/link, 0311–0313/0317 Bluetooth WCN3990, 0314 helper inject, 0315 Wi-Fi preferred route, 0318 arm64e PAC emulation, 0319 AMFI dyld policy, 0320 TFA9874 audio, 0321–0323 audio host clock/work interval/RT quantum, 0324 owner-dataprotect (emulated data-protection class for wallpaper/PosterBoard), 0325 fractional-MHz microtime fix (19.2 MHz timer), 0326 SweetSurface 1D wide surface (16 MiB) |
 | `xnu/gpu-abi/` | Kernel/userland GPU interface header (SweetAdreno user client) |
 | `wifi/lx/` | LinuxKPI + Linux ath10k + FreeBSD compat sources built into `ath10k.o` by `tools/mk-ath10k.py` |
 | `xnu/patches-11215/hakios.*` | Wi-Fi glue: Apple80211 user client, station boundary, network interface, QMI/QRTR, ath10k LinuxKPI OS layer |
