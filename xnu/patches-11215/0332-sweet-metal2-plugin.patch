@@ -1,0 +1,23 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -792,9 +792,18 @@
+ 		 * CHLDevice declines (nil: no device, as without the properties) when the GPU is not ready, when
+ 		 * /System/Library/Extensions/Chlorophyll.bundle/chlorophyll.off exists, or for processes in /System/Library/Extensions/Chlorophyll.bundle/chlorophyll.deny.
+ 		 */
++		/* 0332: boot-arg sweetmtl=2 makes SweetMetal2 (metal2vulkan + Turnip, over SweetAdreno630) the system Metal driver. */
++		uint32_t sweetmtl = 0;
++		(void)PE_parse_boot_argn("sweetmtl", &sweetmtl, sizeof(sweetmtl));
+ 		uint32_t chlorophyll = 0;
+ 		(void)PE_parse_boot_argn("chlorophyll", &chlorophyll, sizeof(chlorophyll));
+-		if (chlorophyll) {
++		if (sweetmtl == 2) {
++			accel->setProperty("MetalPluginName", "SweetMetal2");
++			accel->setProperty("MetalPluginClassName", "SweetMTL2Device");
++			accel->setProperty("IOGLBundleName", "SweetMetal2");
++			accel->setProperty("model", "Adreno 640");
++			IOLog("SWEET FB: IOAcceleratorES names SweetMetal2.bundle as the Metal driver (sweetmtl=2)\n");
++		} else if (chlorophyll) {
+ 			const char *cls = (chlorophyll >= 2) ? "BGMTLDevice" : "CHLDevice";
+ 			accel->setProperty("MetalPluginName", "Chlorophyll");
+ 			accel->setProperty("MetalPluginClassName", cls);

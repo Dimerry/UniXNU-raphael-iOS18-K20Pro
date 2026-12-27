@@ -45,6 +45,7 @@ enum sweet_gpu_selector {
 	SWEET_GPU_SEL_SURFACE_BO        = 0x71, /* struct sweet_gpu_surface_bo (in/out): IOSurface memory as a BO */
 	SWEET_GPU_SEL_BO_SYNC           = 0x72, /* struct sweet_gpu_bo_sync: clean+invalidate the CPU alias of a BO */
 	SWEET_GPU_SEL_DEBUG             = 0x73, /* struct sweet_gpu_debug (out): read-only register snapshot, safe when GX is off */
+	SWEET_GPU_SEL_IMPORT_VA         = 0x74, /* struct sweet_gpu_import_va (in/out): pin caller pages as a BO (Turnip host import) */
 };
 
 /* Memory mapping: IOConnectMapMemory64(conn, memoryType = BO handle, task, &addr, &size,
@@ -232,6 +233,15 @@ struct sweet_gpu_bo_sync {
 	uint64_t offset;        /* byte range inside the BO; size 0 = to the end */
 	uint64_t size;
 };
+/* Pin [address, address+size) of the calling task (16 KiB page aligned, 4 KiB multiple, <= 256 MiB) as a BO.
+ * The caller keeps its own mapping and must clean/invalidate the CPU caches around GPU use. */
+struct sweet_gpu_import_va {
+	uint64_t address;		/* in: caller virtual address */
+	uint64_t size;		/* in: bytes */
+	uint32_t handle;		/* out: BO handle */
+	uint32_t reserved;		/* out: zero */
+};
+
 
 /* SWEET_GPU_SEL_DEBUG: word index -> meaning. GPU-core words (26..39) are 0 unless w[0] bit0 is set.
  *  0 flags: bit0 GPU core readable (GX GDSC on + gfx3d clock on), bit1 lost, bit2 ready

@@ -1,0 +1,150 @@
+diff --git a/iokit/Kernel/arm/SweetAdreno.cpp b/iokit/Kernel/arm/SweetAdreno.cpp
+--- a/iokit/Kernel/arm/SweetAdreno.cpp
++++ b/iokit/Kernel/arm/SweetAdreno.cpp
+@@ -83,6 +83,7 @@
+ 	IOMemoryDescriptor       *md;           /* NULL: free slot */
+ 	IOBufferMemoryDescriptor *buf;          /* == md for BOs made by GEM_NEW, else NULL */
+ 	SweetSurface             *surface;      /* retained for surface BOs */
++	bool                      imported;     /* BO pinned from a caller address range (IMPORT_VA) */
+ 	uint8_t                  *kva;          /* kernel alias (write-combined for GEM_NEW BOs) */
+ 	uint64_t                  size;
+ 	uint64_t                  iova;
+@@ -130,6 +131,7 @@
+ 	IOReturn waitFenceCall(struct sweet_msm_wait_fence *r);
+ 	IOReturn surfaceBo(struct sweet_gpu_surface_bo *r);
+ 	IOReturn aliasGem(struct sweet_gem *g, struct sweet_gpu_surface_bo *r);
++	IOReturn importVa(struct sweet_gpu_import_va *r);
+ 	IOReturn boSync(struct sweet_gpu_bo_sync *r);
+ 
+ public:
+@@ -422,6 +424,10 @@
+ 		g->aliasK->release();
+ 		g->aliasK = NULL;
+ 	}
++	if (done && g->imported && g->md != NULL) {
++		g->md->complete();
++		g->imported = false;
++	}
+ 	OSSafeReleaseNULL(g->md);
+ 	g->buf = NULL;
+ 	if (g->surface != NULL) {
+@@ -975,6 +981,70 @@
+ 	r->alias_size = (uint64_t)g->alias->getLength();
+ 	r->flags |= SWEET_GPU_SBO_ALIAS;
+ 	return kIOReturnSuccess;
++}
++
++/* Pin a caller address range (page aligned, xnu PAGE_SIZE) as a BO for host-imported memory (Turnip BoImport). */
++IOReturn
++SweetAdrenoUserClient::importVa(struct sweet_gpu_import_va *r)
++{
++	if (r->address == 0 || r->size == 0 || r->size > GEM_SIZE_MAX ||
++	    (r->address & (PAGE_SIZE - 1)) || (r->size & (GPU_PAGE - 1))) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t first = trunc_page_64(r->address);
++	uint64_t length = round_page_64(r->address + r->size) - first;
++	IOMemoryDescriptor *md = NULL;
++	IOReturn held = kIOReturnNoMemory;
++	int attempt;
++	for (attempt = 0; attempt < 2; attempt++) {
++		OSSafeReleaseNULL(md);
++		md = IOMemoryDescriptor::withAddressRange((mach_vm_address_t)first, (mach_vm_size_t)length,
++		    attempt == 0 ? kIODirectionInOut : kIODirectionOut, fTask);
++		held = md != NULL ? md->prepare() : kIOReturnNoMemory;
++		if (held == kIOReturnSuccess) {
++			break;
++		}
++	}
++	if (held != kIOReturnSuccess) {
++		OSSafeReleaseNULL(md);
++		return kIOReturnVMError;
++	}
++	bool ro = attempt != 0;
++	uint64_t size = (r->size + GPU_PAGE - 1) & ~(GPU_PAGE - 1);
++	uint32_t handle = 0;
++	sweet_gpu_lock();
++	IOReturn ret = kIOReturnNoResources;
++	if (!sweet_gpu_ready()) {
++		ret = kIOReturnNotReady;
++	} else {
++		for (uint32_t n = 0; n < GEM_MAX; n++) {
++			uint32_t i = (fNextGem + n) % GEM_MAX;
++			if (fGems[i].md == NULL) {
++				struct sweet_gem *g = &fGems[i];
++				bzero(g, sizeof(*g));
++				g->md = md;
++				g->size = size;
++				g->imported = true;
++				ret = mapGem(g, ro ? SWEET_MSM_BO_GPU_READONLY : 0, &handle, 0, 0);
++				if (ret == kIOReturnSuccess) {
++					fNextGem = i + 1;
++					md = NULL;
++				} else {
++					bzero(g, sizeof(*g));
++				}
++				break;
++			}
++		}
++	}
++	sweet_gpu_unlock();
++	if (ret == kIOReturnSuccess) {
++		r->handle = handle;
++		r->reserved = 0;
++	} else if (md != NULL) {
++		md->complete();
++		md->release();
++	}
++	return ret;
+ }
+ 
+ IOReturn
+@@ -1206,6 +1276,7 @@
+ 		struct sweet_gpu_info info;
+ 		struct sweet_gpu_surface_bo surface;
+ 		struct sweet_gpu_bo_sync sync;
++		struct sweet_gpu_import_va import;
+ 		struct sweet_gpu_debug debug;
+ 		uint32_t queueId;
+ 	} r;
+@@ -1342,6 +1413,11 @@
+ 		outLen = args->structureOutputSize >= SWEET_GPU_SURFACE_BO_MINOR2_SIZE ? (uint32_t)SWEET_GPU_SURFACE_BO_MINOR2_SIZE :
+ 		    (args->structureOutputSize >= SWEET_GPU_SURFACE_BO_MINOR1_SIZE ? (uint32_t)SWEET_GPU_SURFACE_BO_MINOR1_SIZE :
+ 		    (uint32_t)SWEET_GPU_SURFACE_BO_V1_SIZE);
++		break;
++	case SWEET_GPU_SEL_IMPORT_VA:
++		NEED(struct sweet_gpu_import_va);
++		ret = importVa(&r.import);
++		outLen = sizeof(r.import);
+ 		break;
+ 	case SWEET_GPU_SEL_DEBUG:
+ 		sweet_gpu_lock();
+diff --git a/iokit/Kernel/arm/SweetAdrenoABI.h b/iokit/Kernel/arm/SweetAdrenoABI.h
+--- a/iokit/Kernel/arm/SweetAdrenoABI.h
++++ b/iokit/Kernel/arm/SweetAdrenoABI.h
+@@ -45,6 +45,7 @@
+ 	SWEET_GPU_SEL_SURFACE_BO        = 0x71, /* struct sweet_gpu_surface_bo (in/out): IOSurface memory as a BO */
+ 	SWEET_GPU_SEL_BO_SYNC           = 0x72, /* struct sweet_gpu_bo_sync: clean+invalidate the CPU alias of a BO */
+ 	SWEET_GPU_SEL_DEBUG             = 0x73, /* struct sweet_gpu_debug (out): read-only register snapshot, safe when GX is off */
++	SWEET_GPU_SEL_IMPORT_VA         = 0x74, /* struct sweet_gpu_import_va (in/out): pin caller pages as a BO (Turnip host import) */
+ };
+ 
+ /* Memory mapping: IOConnectMapMemory64(conn, memoryType = BO handle, task, &addr, &size,
+@@ -231,8 +232,17 @@
+ 	uint32_t flags;         /* 0 */
+ 	uint64_t offset;        /* byte range inside the BO; size 0 = to the end */
+ 	uint64_t size;
++};
++/* Pin [address, address+size) of the calling task (16 KiB page aligned, 4 KiB multiple, <= 256 MiB) as a BO.
++ * The caller keeps its own mapping and must clean/invalidate the CPU caches around GPU use. */
++struct sweet_gpu_import_va {
++	uint64_t address;		/* in: caller virtual address */
++	uint64_t size;		/* in: bytes */
++	uint32_t handle;		/* out: BO handle */
++	uint32_t reserved;		/* out: zero */
+ };
+ 
++
+ /* SWEET_GPU_SEL_DEBUG: word index -> meaning. GPU-core words (26..39) are 0 unless w[0] bit0 is set.
+  *  0 flags: bit0 GPU core readable (GX GDSC on + gfx3d clock on), bit1 lost, bit2 ready
+  *  1 GMU RPMH_POWER_STATE (0xf = hardware slumber)   2 SPTPRAC_PWR_CLK_STATUS   3 AO_AHB_FENCE_CTRL (0 = allow)
