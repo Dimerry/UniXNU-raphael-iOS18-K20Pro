@@ -84,7 +84,7 @@
 
 ## 已知限制 / 后续
 
-- 主屏小组件仍显示“等待中…”；`WidgetRenderer_Default` 有/无 SweetMetal2 设备（已 A/B 测过 CPU 路径）都同样显示等待，`chronod` 允许/排除 Metal 也相同；WidgetKit 扩展会被 `chronod` 正常 spawn 并 check-in（Batteries/ScreenTime 等），`WidgetRenderer` 也持续写 `snapshot-cache`，但 `BarcodeScannerWidgetExtension` 在 WidgetKit Swift assertion 中崩溃；不是 GPU 白名单问题，需后续单独查 WidgetKit/chronod 数据链路。
+- 主屏小组件仍显示“等待中…”；`WidgetRenderer_Default` 有/无 SweetMetal2 设备（已 A/B 测过 CPU 路径）都同样显示等待，`chronod` 允许/排除 Metal 也相同；WidgetKit 扩展会被 `chronod` 正常 spawn 并 check-in（Batteries/ScreenTime 等），`WidgetRenderer` 也持续写 `snapshot-cache`，但 `BarcodeScannerWidgetExtension` 在 WidgetKit Swift assertion 中崩溃。进一步查 `chronod` 的 `chrono.sql`（19 个扩展只有 Control Center / Batteries / ScreenTime / People / BarcodeScanner 等，主页最上层 Smart Stack 的 Weather / Maps / Notes / Calendar / News / Photos 扩展根本没有 Descriptor），删除 DB 并重启 chronod/整机重建后仍只有 19 个，问题更像扩展/Descriptor 发现链路而非 GPU 白名单。
 - 已完成并验证：`/var/local/mtl2-clients` 排除 `chronod`；CA 全局/backboardd 偏好写入；`sweetgpuubwc=1`；`0333` Safari/WebKit 10-bit 表面；`0334` RPMh MC0/SH0 总线投票。
 - 后续可选：
   1. 继续做 `sweetddr=0` / `sweetgpuubwc=0` 的性能与温度对比，确认默认值。
