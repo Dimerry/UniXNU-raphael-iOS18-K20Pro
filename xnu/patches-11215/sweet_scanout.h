@@ -80,6 +80,14 @@ uint32_t sweet_scanout_flush_bits(void);
 
 /* The last flush has been taken: the pipe reads what it was given last. */
 bool sweet_scanout_latched(void);
+/* 0331: sweetfb_tearwait=1 (enables the framebuffer's off-work-loop presentation worker). */
+bool sweet_scanout_tear_enabled(void);
+/* 0331: tear alignment enabled and the panel is inside vertical blanking (safe to submit). */
+bool sweet_scanout_tear_ready(void);
+/* 0331: us until the next tear-aligned submit window (capped for polling); 0 = ready/off. */
+uint32_t sweet_scanout_tear_delay_us(void);
+/* 0331: short thread-context sleep used by the framebuffer tear worker. */
+void sweet_scanout_nap_us(unsigned us);
 /* The same, waiting for it at most MAX_MS (naps of 250 us, thread context). */
 bool sweet_scanout_wait_latched(unsigned max_ms);
 

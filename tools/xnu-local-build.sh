@@ -10,7 +10,8 @@
 #      KERNEL_EXTRA_OBJECTS (default: the ath10k.o built by tools/mk-ath10k.py)
 #      XNU_SKIP_PATCHES  whitespace-separated filename prefixes not copied into dxb (A/B bisects).
 #                        Default: the macOS-desktop-only additions (0295-0303 macOS pieces) and the
-#                        raphael cpufreq governor 0307 (SpringBoard SIGTRAP); set to "" to build all.
+#                        0308 desktop gate; set to "" to build all. The raphael cpufreq governor 0307
+#                        is enabled (paired with 0330 waiting for GPU bring-up before touching OSM).
 #                        e.g. "0295" skips only 0295; keep the support files, only listed patches are left out.
 #      GEOBLOCK_REFRESH=1 re-download the APNIC CN table even if sweet_geoblock_cn.h exists.
 #      CCACHE_DIR defaults to $XNU_LOCAL_DIR/ccache.
@@ -144,9 +145,10 @@ cp "$HDR_CACHE"/*.h xnu/EXTERNAL_HEADERS/TrustCache/
 # iOS-only kernel: these macOS 15.3 desktop additions (Quarantine policy, IOHIDSystem/SweetIOFramebuffer,
 # IOSurfaceRoot/WCS additions, IOMobileFramebuffer macOS selectors, getService, SHA3/SB emulation,
 # macOS ext_resolver and sandbox sentinel, plus the 0308 desktop gate) are not used by iOS 18. The old
-# 0304 CTLFLAG_KERN and the 0307 raphael cpufreq governor each trigger SpringBoard SIGTRAP at
-# 0x1a3332e30; 0304 is replaced by the direct setter patch and 0307 is left out for now.
-DEFAULT_XNU_SKIP_PATCHES="0295 0296 0297 0298 0299 0300 0301 0302-sweet-macos-ext-resolver 0303-sweet-macos-sandbox-sentinel-quarantine 0307 0308"
+# 0304 CTLFLAG_KERN triggered SpringBoard SIGTRAP at 0x1a3332e30 and is replaced by the direct setter
+# patch. 0307 runs the raphael cpufreq governor; 0330 delays its OSM writes until GPU bring-up finishes
+# (writing perf states while the GMU boots made the GMU stop in about half the boots).
+DEFAULT_XNU_SKIP_PATCHES="0295 0296 0297 0298 0299 0300 0301 0302-sweet-macos-ext-resolver 0303-sweet-macos-sandbox-sentinel-quarantine 0308"
 SKIP_PATCHES="${XNU_SKIP_PATCHES-$DEFAULT_XNU_SKIP_PATCHES}"
 
 skipped=""

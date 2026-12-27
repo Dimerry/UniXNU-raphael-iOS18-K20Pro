@@ -20,6 +20,10 @@ The kernel side is two patches in `xnu/patches-11215/`:
 - `0332-sweet-metal2-plugin.patch` makes boot-arg `sweetmtl=2` publish `MetalPluginName = SweetMetal2`,
   `MetalPluginClassName = SweetMTL2Device`, `IOGLBundleName = SweetMetal2` on `IOAcceleratorES` (Chlorophyll's
   `chlorophyll=1` branch is kept).  Without `sweetmtl=2` Metal still sees no device and the old path works unchanged.
+- `0333-sweet-surface-webcontent-10bit.patch` (from ios-flame `0104`/`0123`/`0124`) sums planar surface geometry and
+  remaps 10-bit WebContent surfaces to BGRA; `sweetsurf10=0/2` controls it.  **Compiled, pending device A/B.**
+- `0334-sweet-gpu-ddr-noc-vote.patch` (from ios-flame `0102`/`0120`/`0122`) adds a generic RPMh `sweet_rpmh_write()`
+  and votes BCM `MC0`/`SH0` at GPU bring-up; `sweetddr=0` disables it.  **Compiled, pending device A/B.**
 
 ## Layout
 

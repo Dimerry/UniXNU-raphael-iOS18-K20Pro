@@ -1,0 +1,41 @@
+fb: ignore IOMFB selector 50 brightness correction when the backlight service drives DCS
+
+On iOS 18, with AppleARMBacklight handling the slider through brightness-nits,
+backboardd still calls IOMobileFramebuffer selector 50 (setBrightnessCorrection)
+with a 16.16 correction: 0x10000 (1.0) at boot and after unlock, 0x1999 (0.1)
+just before display off. 0284 read selector 50 as the 0..10000 slider and mapped
+0x10000 to DCS level 2047, so every unlock overrode the user's brightness with
+the panel maximum (screen very bright after unlock, even though the slider's
+level was still set). Ignore selector 50 while AppleARMBacklight drives DCS and
+keep the old mapping only for the sweetfb_blsvc=0 fallback.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -4353,8 +4353,25 @@
+ 		}
+ 		break;
+ 	case kSweetFBSetBrightnessCorrection:
+-		/* 0284: the brightness slider. A DCS 0x51 packet goes out here, on the caller's thread (it may sleep). */
++		/*
++		 * 0284: the brightness slider, for a build without the backlight service.
++		 * 0327: on iOS 18 AppleARMBacklight is the brightness path and selector 50 is a 16.16
++		 * brightness correction (0x10000 = 1.0 at boot and after unlock, 0x1999 = 0.1 before
++		 * display off). Treating that as the 0..10000 slider mapped 0x10000 to DCS 2047, so
++		 * every unlock overrode the user's brightness with the maximum level. Ignore selector
++		 * 50 while AppleARMBacklight drives DCS; keep the old mapping only for the
++		 * sweetfb_blsvc=0 fallback (or a value that is already a DCS level).
++		 */
+ 		if (args->scalarInputCount >= 1 && sweet_board_raphael()) {
++			if (fFB->fBacklight != NULL && fFB->fBacklight->fDcs) {
++				static uint32_t last_correction = ~0u;
++				const uint32_t raw = (uint32_t)args->scalarInput[0];
++				if (raw != last_correction) {
++					last_correction = raw;
++					IOLog("SWEET FB: selector 50 correction %u (16.16) ignored; AppleARMBacklight drives DCS\n", raw);
++				}
++				break;
++			}
+ 			static uint32_t last_raw;
+ 			static int range;       /* 0: not seen yet, 10000: 0..10000 units, 2047: already a DCS level */
+ 			static unsigned writes, errors;

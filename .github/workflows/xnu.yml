@@ -54,9 +54,9 @@ env:
   # Match the Xcode 16.2 build: newer clang detects -fbounds-safety and enables it, which then
   # rejects Skywalk's counted_by flexible-array macros on Xcode 27.
   BOUND_CHECKS: "0"
-  # iOS-only kernel: omit macOS-desktop additions (0295-0303 macOS pieces), the 0308 desktop gate and
-  # the raphael cpufreq governor 0307 (SpringBoard SIGTRAP); 0304 is the direct setter patch.
-  IOS_ONLY_SKIP: "0295 0296 0297 0298 0299 0300 0301 0302-sweet-macos-ext-resolver 0303-sweet-macos-sandbox-sentinel-quarantine 0307 0308"
+  # iOS-only kernel: omit macOS-desktop additions (0295-0303 macOS pieces) and the 0308 desktop gate;
+  # 0304 is the direct setter patch, 0307 (raphael cpufreq) is gated by 0330 until GPU bring-up ends.
+  IOS_ONLY_SKIP: "0295 0296 0297 0298 0299 0300 0301 0302-sweet-macos-ext-resolver 0303-sweet-macos-sandbox-sentinel-quarantine 0308"
 
 jobs:
   build:

@@ -1,0 +1,73 @@
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -700,6 +700,30 @@
+ 	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
+ 	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
++	/*
++	 * 0333 (from ios-flame 0104/0123/0124): CoreGraphics in WebKit's content process draws
++	 * its 10-bit tiles through BGRA surfaces and reads the format back; other clients
++	 * (CA software renderer in chronod, Metal in widget extensions) draw the format they
++	 * asked for. Remap only WebContent by default; sweetsurf10=0 never, =2 always.
++	 */
++	static int remap10 = -1;
++	if (remap10 < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("sweetsurf10", &v, sizeof(v));
++		remap10 = (int)v;
++	}
++	char surfWho[32] = "";
++	proc_selfname(surfWho, sizeof(surfWho));
++	bool remap = remap10 == 2 || (remap10 == 1 && strcmp(surfWho, "com.apple.WebKit.WebContent") == 0);
++	bool one_plane = false;
++	if (remap) {
++		if (s->pixelFormat == 0x77333072u || s->pixelFormat == 0x6C313072u || s->pixelFormat == 0x77333052u) {
++			s->pixelFormat = 0x42475241u;           /* BGRA */
++		} else if (s->pixelFormat == 0x62336138u) {
++			s->pixelFormat = 0x42475241u;
++			one_plane = true;
++		}
++	}
+ 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
+ 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
+ 	if (s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0 ||
+@@ -717,7 +741,7 @@
+ 	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+ 
+-	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	OSArray *planes = one_plane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
+ 	s->planeCount = 0;
+ 	if (planes != NULL) {
+ 		uint64_t next = s->offset;
+@@ -754,6 +778,29 @@
+ 			}
+ 		}
+ 		s->planeCount = planes->getCount();
++		/*
++		 * (ios-flame 0104) Planar surfaces whose creator gave no top-level geometry:
++		 * report the sum over the planes (b3a8 = BGRA + A8: 5 bytes per pixel), as Core
++		 * Animation checks IOSurfaceGetBytesPerRow against the format's full pixel size
++		 * ("unexpected bytes-per-row value of 4544, expected at least 5625": Safari pages
++		 * stayed blank). The allocation comes from the planes alone.
++		 */
++		if (props->getObject("IOSurfaceBytesPerRow") == NULL && s->planeCount > 1) {
++			uint32_t bpr = 0, bpe = 0;
++			end = s->offset;
++			for (uint32_t i = 0; i < s->planeCount; i++) {
++				const struct sweet_surface_plane *p = &s->planes[i];
++				bpr += (uint32_t)((uint64_t)p->bytesPerRow * s->width / (p->width ? p->width : 1));
++				bpe += p->bytesPerElement;
++				if ((uint64_t)p->offset + p->size > end) {
++					end = (uint64_t)p->offset + p->size;
++				}
++			}
++			s->bytesPerRow = bpr;
++			if (props->getObject("IOSurfaceBytesPerElement") == NULL && bpe <= 64) {
++				s->bytesPerElement = (uint16_t)bpe;
++			}
++		}
+ 	}
+ 
+ 	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);

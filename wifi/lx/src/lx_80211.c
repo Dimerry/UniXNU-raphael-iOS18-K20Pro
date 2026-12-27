@@ -1253,41 +1253,64 @@ sae_send(struct lx_radio *radio, unsigned sequence, unsigned status, const uint8
 static int
 sae_authenticate(struct lx_radio *radio, const struct hakios_sta_join *what)
 {
-	struct lx_sae *s = lx_sae_new(radio->vif->addr, radio->target.address, what->ssid, what->ssid_length,
-	    what->passphrase, what->passphrase_length, radio->h2e);
-	if (!s) return ENOMEM;
-	uint8_t bytes[1024], received[1024], token[255]; unsigned token_len = 0;
-	int error = ETIMEDOUT; bool committed = false;
-	lx_os_lock(); radio->auth_length = 0; lx_os_unlock();
-	for (unsigned attempt = 0; attempt < 5; attempt++) {
-		unsigned n = sizeof(bytes);
-		if (lx_sae_commit(s, token, token_len, bytes, &n) || !sae_send(radio, 1, radio->h2e ? 126 : 0, bytes, n)) { error = EIO; break; }
-		n = sae_wait(radio, received);
-		if (n < 4) continue;
-		unsigned sequence = received[0] | received[1] << 8, status = received[2] | received[3] << 8;
-		printf("lx: SAE commit response sequence %u status %u, %u bytes\n", sequence, status, n - 4);
-		if (sequence != 1) continue;
-		if (status == 76 && n >= 6 && received[4] == 19 && !received[5]) {
-			const uint8_t *t = received + 6; unsigned have = n - 6;
-			if (radio->h2e) {
-				if (have < 3 || t[0] != 255 || t[1] < 1 || t[1] > have - 2 || t[2] != 93) { error = EAUTH; break; }
-				have = t[1] - 1; t += 3;
+	/*
+	 * Leaving a WPA3/PMF network uses an unprotected deauthentication (the WMI
+	 * management path cannot encrypt it), so the access point can still be in
+	 * SA Query with our MAC when a reconnect starts and answer the first SAE
+	 * commit with status 30 ("rejected temporarily").  wifid reports that as
+	 * "incorrect password"; retry with a fresh SAE exchange for a few seconds
+	 * and report a timeout, not EAUTH, if the AP never accepts it.
+	 */
+	static const unsigned retry_ms[] = { 300, 600, 1200, 2400 };
+	int error = ETIMEDOUT;
+
+	for (unsigned round = 0; round < 1 + sizeof(retry_ms) / sizeof(retry_ms[0]); round++) {
+		struct lx_sae *s = lx_sae_new(radio->vif->addr, radio->target.address, what->ssid, what->ssid_length,
+		    what->passphrase, what->passphrase_length, radio->h2e);
+		if (!s) return ENOMEM;
+		uint8_t bytes[1024], received[1024], token[255]; unsigned token_len = 0;
+		int round_error = ETIMEDOUT; bool committed = false, retry = false;
+		lx_os_lock(); radio->auth_length = 0; lx_os_unlock();
+		for (unsigned attempt = 0; attempt < 5; attempt++) {
+			unsigned n = sizeof(bytes);
+			if (lx_sae_commit(s, token, token_len, bytes, &n) || !sae_send(radio, 1, radio->h2e ? 126 : 0, bytes, n)) { round_error = EIO; break; }
+			n = sae_wait(radio, received);
+			if (n < 4) continue;
+			unsigned sequence = received[0] | received[1] << 8, status = received[2] | received[3] << 8;
+			printf("lx: SAE commit response sequence %u status %u, %u bytes\n", sequence, status, n - 4);
+			if (sequence != 1) continue;
+			if (status == 30) {
+				retry = true;
+				round_error = ETIMEDOUT;
+				break;
 			}
-			if (!have || have > sizeof(token)) { error = EAUTH; break; }
-			memcpy(token, t, have); token_len = have; continue;
+			if (status == 76 && n >= 6 && received[4] == 19 && !received[5]) {
+				const uint8_t *t = received + 6; unsigned have = n - 6;
+				if (radio->h2e) {
+					if (have < 3 || t[0] != 255 || t[1] < 1 || t[1] > have - 2 || t[2] != 93) { round_error = EAUTH; break; }
+					have = t[1] - 1; t += 3;
+				}
+				if (!have || have > sizeof(token)) { round_error = EAUTH; break; }
+				memcpy(token, t, have); token_len = have; continue;
+			}
+			if (status != (radio->h2e ? 126u : 0u) || lx_sae_accept_commit(s, received + 4, n - 4)) { round_error = EAUTH; break; }
+			committed = true; break;
 		}
-		if (status != (radio->h2e ? 126u : 0u) || lx_sae_accept_commit(s, received + 4, n - 4)) { error = EAUTH; break; }
-		committed = true; break;
+		for (unsigned attempt = 0; committed && attempt < 3; attempt++) {
+			unsigned n = sizeof(bytes);
+			if (lx_sae_confirm(s, bytes, &n) || !sae_send(radio, 2, 0, bytes, n)) { round_error = EIO; break; }
+			n = sae_wait(radio, received);
+			if (n < 4 || received[0] != 2 || received[1]) continue;
+			round_error = received[2] || received[3] || lx_sae_accept_confirm(s, received + 4, n - 4, radio->wpa.pmk, radio->pmkid) ? EAUTH : 0;
+			break;
+		}
+		lx_sae_delete(s); explicit_bzero(bytes, sizeof(bytes)); explicit_bzero(token, sizeof(token));
+		error = round_error;
+		if (!retry) break;
+		unsigned delay = retry_ms[round];
+		lx_tell("lx: SAE commit rejected temporarily (status 30); retrying in %u ms\n", delay);
+		lx_pause_ms(delay);
 	}
-	for (unsigned attempt = 0; committed && attempt < 3; attempt++) {
-		unsigned n = sizeof(bytes);
-		if (lx_sae_confirm(s, bytes, &n) || !sae_send(radio, 2, 0, bytes, n)) { error = EIO; break; }
-		n = sae_wait(radio, received);
-		if (n < 4 || received[0] != 2 || received[1]) continue;
-		error = received[2] || received[3] || lx_sae_accept_confirm(s, received + 4, n - 4, radio->wpa.pmk, radio->pmkid) ? EAUTH : 0;
-		break;
-	}
-	lx_sae_delete(s); explicit_bzero(bytes, sizeof(bytes)); explicit_bzero(token, sizeof(token));
 	lx_tell("lx: SAE group 19 %s authentication: %d\n", radio->h2e ? "H2E" : "H&P", error);
 	return error;
 }

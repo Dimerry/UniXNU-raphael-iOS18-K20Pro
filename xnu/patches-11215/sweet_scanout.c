@@ -474,6 +474,67 @@ sc_tear_init(void)
 	}
 }
 
+bool
+sweet_scanout_tear_enabled(void)
+{
+	sc_tear_init();
+	return __atomic_load_n(&sc_tearwait, __ATOMIC_ACQUIRE);
+}
+
+/* 0331: a short sleep for the framebuffer's tear worker (thread context). */
+void
+sweet_scanout_nap_us(unsigned us)
+{
+	sc_nap_us(us);
+}
+
+/*
+ * 0331: microseconds until the panel reaches blanking (at most 2 ms per call so the tear
+ * worker can re-check power and pending state). 0 means ready now or tear alignment off.
+ */
+uint32_t
+sweet_scanout_tear_delay_us(void)
+{
+	if (!sweet_scanout_ready()) {
+		return 0;
+	}
+	sc_tear_init();
+	if (!__atomic_load_n(&sc_tearwait, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	const uint32_t line = mdp_rd(SC_INTF1 + IF_TEAR_LINE);
+	if (line >= SC_PANEL_VHEIGHT) {
+		return 0;
+	}
+	/* ~6.9 us/line on the 2340-line, 60 Hz panel; near the edge, poll every 50 us. */
+	uint64_t est = (uint64_t)(SC_PANEL_VHEIGHT - line) * 69u / 10u;
+	if (est > 300u) {
+		est -= 250u;
+	} else {
+		est = 50u;
+	}
+	return (uint32_t)(est > 2000u ? 2000u : est);
+}
+
+/*
+ * 0331: may the framebuffer submit the next direct-scanout frame now? With tear alignment on,
+ * wait for the panel's blanking interval; show() still waits for the exact end. The framebuffer
+ * runs this off its work loop in a worker thread, so pending frames do not block timers/SwapWait.
+ */
+bool
+sweet_scanout_tear_ready(void)
+{
+	if (!sweet_scanout_ready()) {
+		return true;
+	}
+	sc_tear_init();
+	if (!__atomic_load_n(&sc_tearwait, __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+	const uint32_t line = mdp_rd(SC_INTF1 + IF_TEAR_LINE);
+	return line >= SC_PANEL_VHEIGHT;
+}
+
 /*
  * Command-mode kickoff (dpu_encoder_phys_cmd.c): stop the panel's self refresh, wait for the scan
  * pointer to reach the end of the frame, hand the new frame over, then reconnect. Without this the
@@ -498,7 +559,7 @@ sc_tear_begin(void)
 	sc_tear_active = true;
 	for (unsigned i = 0; i < 2000; i++) {
 		const uint32_t line = mdp_rd(SC_INTF1 + IF_TEAR_LINE);
-		if (line == 0 || line >= SC_PANEL_VHEIGHT) {
+		if (line >= SC_PANEL_VHEIGHT) {
 			return;             /* reached blanking */
 		}
 		sc_nap_us(10);

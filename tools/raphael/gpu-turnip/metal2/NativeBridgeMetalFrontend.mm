@@ -392,6 +392,22 @@ static std::string quartzCoreCallers();
  NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values error:&error];
  handler(function,error);
 }
+// iOS 18 / AVFoundation Metal SPI: a pipeline library or function cache only hints Apple's offline compiler; the runtime compiles the
+// function itself, so all overloads forward to the same specialization path.
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values pipelineLibrary:(id)pipelineLibrary error:(NSError **)error {
+ (void)pipelineLibrary;
+ if(!values)return [self newFunctionWithName:name];
+ return [self newFunctionWithName:name constantValues:values error:error];
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values functionCache:(id)cache specializedName:(NSString *)specializedName error:(NSError **)error {
+ (void)cache;(void)specializedName;
+ if(!values)return [self newFunctionWithName:name];
+ return [self newFunctionWithName:name constantValues:values error:error];
+}
+- (void)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)values functionCache:(id)cache specializedName:(NSString *)specializedName completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+ NSError *error=nil;id<MTLFunction> function=[self newFunctionWithName:name constantValues:values functionCache:cache specializedName:specializedName error:&error];
+ if(handler)handler(function,error);
+}
 - (MTLLibraryType)type {return MTLLibraryTypeExecutable;}
 // The descriptor's name and constants; its specialized name only labels Metal's function and its options ask for compile-time work the
 // runtime does when the function is made.
@@ -401,6 +417,16 @@ static std::string quartzCoreCallers();
  id<MTLFunction> function=[self newFunctionWithName:d.name];
  if(!function){if(error)*error=nbError([NSString stringWithFormat:@"function %@: %@",d.name,lastError()]);return nil;}
  if(error)*error=nil;return function;
+}
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+ NSError *error=nil;id<MTLFunction> function=[self newFunctionWithDescriptor:d error:&error];
+ if(handler)handler(function,error);
+}
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d destinationArchive:(id)archive error:(NSError **)error {
+ (void)archive;return [self newFunctionWithDescriptor:d error:error];
+}
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d destinationArchive:(id)archive functionCache:(id)cache completionHandler:(void (^)(id<MTLFunction>,NSError *))handler {
+ (void)archive;(void)cache;[self newFunctionWithDescriptor:d completionHandler:handler];
 }
 - (NSArray<NSString *> *)functionNames {
  NSMutableArray *names=[NSMutableArray array];

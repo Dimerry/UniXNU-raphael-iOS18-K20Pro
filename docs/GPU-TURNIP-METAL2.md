@@ -32,6 +32,10 @@
   - 对齐要求：地址按 xnu `PAGE_SIZE` 对齐，size 为 4 KiB 倍数且 ≤ 256 MiB。
 - `xnu/patches-11215/0332-sweet-metal2-plugin.patch`
   - 在现有 `SWEET FB` 的 `IOAcceleratorES` 上增加 `sweetmtl=2` 分支，发布 `MetalPluginName=SweetMetal2`、`MetalPluginClassName=SweetMTL2Device`、`IOGLBundleName=SweetMetal2`；保留 Chlorophyll 分支。
+- `xnu/patches-11215/0333-sweet-surface-webcontent-10bit.patch`（本地编译通过，待上机复核）
+  - 从 ios-flame `0104`/`0123`/`0124` 借鉴：planar IOSurface 缺省顶层 geometry 时按 plane 汇总 bytesPerRow/bytesPerElement；仅对 `com.apple.WebKit.WebContent` 把 `w30r`/`l10r`/`w30R`/`b3a8` 10-bit 表面重映射为单平面 BGRA，避免 Safari tile 白屏。`sweetsurf10=0` 禁用、`=2` 强制。
+- `xnu/patches-11215/0334-sweet-gpu-ddr-noc-vote.patch`（本地编译通过，待上机复核）
+  - 从 ios-flame `0102`/`0120`/`0122` 借鉴：`sweet_rpmh.c` 增加通用 1–4 命令 `sweet_rpmh_write()`（支持 VRM/ARC/BCM 资源），GPU bring-up（`a630_run` mode≥4）时对 BCM `MC0`/`SH0` 投最高档总线票；`sweetddr=0` 关闭。
 - Turnip `tu_knl_darwin.cc` 适配器（`tools/raphael/gpu-turnip/mesa/tu_knl_darwin.cc`）把 NativeAdreno 调用翻译到 SweetAdreno630 的 user client：`INFO/GET_PARAM/GEM_NEW/GEM_MAP/GEM_INFO/GEM_CLOSE/SUBMIT/WAIT_FENCE/GET_TIMESTAMP/STATUS/DEBUG` 等；`BoImport` 调用 `SWEET_GPU_SEL_IMPORT_VA` 并使用内核返回的 IOVA（`has_set_iova=false`）。`NativeAdrenoParamsHostImport` 已打开。
 
 ### 用户态 metal2
@@ -73,6 +77,11 @@
 ## 已知限制 / 后续
 
 - 主屏小组件仍显示“等待中…”；`WidgetRenderer_Default` 已能用 SweetMetal2，但 `BarcodeScannerWidgetExtension` 仍在 WidgetKit Swift assertion 中崩溃（与本轮 GPU 栈无直接关系，可后续单独查）。
+- 参考项目对照后的下一步（详见 `tools/raphael/gpu-turnip/README.md` 及分析记录）：
+  1. 测试 `/var/local/mtl2-clients` 排除 `chronod`（ios-flame 记录 chronod 拿到 Metal device 时小组件变白，CPU path 正常），并考虑把 CA 偏好设置写入全局/backboardd plist（andromeda `root-metal-prefs.sh`）。
+  2. 测试 `sweetgpuubwc=1`；`0334` 的 DDR/NoC 投票做性能与温度 A/B（`sweetddr=0` 回退）。
+  3. 用 `0333` 与 WebKit 实测验证 Safari 页面；必要时对照 UniXNU `audit-metal-api-surface.py` 和主机 Metal 测试补前端 selector。
+  4. 开放第三方 App Metal 前补 GPU pool 配额/reserve 与 hang 恢复（ios-flame `0117`/`0122`）；音频 watchdog 参考 zizhan `vdef` guard/work sync 与 marble `AudioIOERecovery`。
 - 未启用第三方 App 的 Metal（默认仅白名单进程；`mtl2-clients` 可按需添加，风险自负）。
 - SweetMetal2 前端对 Metal API 仍是部分实现（无跨进程 shared event 完整语义等），尚未对 WebKit GPU/游戏做全面兼容。
 - 既有限制不变：`audiomxd` 冷启动偶发 RunningBoard watchdog 一次、FairPlay/AMS 未处理、关于本机容量/媒体加载 0 未处理；`sweetgpuubwc` 默认 0 未改。

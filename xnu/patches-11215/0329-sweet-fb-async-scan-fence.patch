@@ -1,0 +1,358 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -117,6 +117,7 @@
+ extern "C" unsigned char iso_font[256 * 16];    /* osfmk/console/iso_font.c: the 8x16 console font */
+ extern "C" void sweet_gpu_hud_state(unsigned *mhz, unsigned *level, unsigned *busy_pct, int *gov, int *state); /* bsd/dev/sweet_a630.c */
+ extern "C" void sweet_cpufreq_hud_mhz(unsigned *a55_mhz, unsigned *a75_mhz);    /* bsd/dev/sweet_cpufreq.c */
++extern "C" void sweet_input_boost(void);    /* bsd/dev/sweet_cpufreq.c: touch/display activity CPU+GPU boost */
+ extern "C" int sweet_battery_hud(int *percent, int *ma);        /* iokit/Kernel/arm/SweetBattery.cpp, 0 = nothing published yet */
+ class SweetSurface;
+ static void sweet_hold_release(SweetSurface **set);
+@@ -135,6 +136,8 @@
+ #include <libkern/c++/OSBoolean.h>      /* kOSBooleanTrue (0287) */
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
+ #include <sys/proc.h>
+ #include <sys/errno.h>
+ 
+@@ -537,6 +540,9 @@
+ 	uint32_t      fSwapNewest, fSwapScanID, fSwapPrevScan, fSwapDone, fCurSwapID;
+ 	uint32_t      fPendFence;       /* 0229: newest GPU fence submitted when the pending swap arrived */
+ 	uint64_t      fPendAbs;         /* 0229: when it arrived */
++	uint32_t      fScanFence;       /* 0329: GPU fence the next scan waits for, without blocking the work loop */
++	uint64_t      fScanFenceAbs;    /* when fScanFence was taken */
++	bool          scanoutFenceReady(uint64_t now);  /* 0329: 1 when fScanFence passed (or timed out) */
+ 	int           gpuGateOpen(uint64_t now);   /* 0279: 1 open, 0 still drawing, 2 GPU never finished */
+ 	uint32_t      fSwapDepth;       /* sweetfb_swapdepth: 1 = SwapWait(N) waits until N latched, 2 (default) = until N-1 latched */
+ 	bool          fWatching;        /* a frame is queued: the swap timer polls for its latch every 500 us */
+@@ -591,6 +597,12 @@
+ 	 */
+ 	bool          fDirect, fEarly;
+ 	IOTimerEventSource *fSwapTimer;
++	/* 0331: worker thread that owns tear-aligned scanout presentation off the work loop */
++	volatile uint32_t fTearReq;
++	bool          fTearWorker, fTearWorkerUp;
++	static void tearWorkerEntry(void *arg, wait_result_t wr);
++	void          tearWorkerLoop(void);
++	void          tearRequest(void);
+ 	uint8_t       fEarlyRec[SWEET_FB_SWAP_REC_SIZE];
+ 	void          quietConsole(void);
+ 	uint32_t      fZcCleanMode;     /* sweetfb_zcclean: 0 never, 1 always (0127 behaviour), 2 auto (patch 0212) */
+@@ -746,6 +758,8 @@
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
++	fScanFence = 0;
++	fScanFenceAbs = 0;
+ 	sweet_busy_init();
+ 	PE_current_console(&video);
+ 	fPhys = video.v_baseAddr;
+@@ -1050,7 +1064,7 @@
+ 					    fLatchConfirm ? 1 : 0, lg < 0 ? 0 : lg, fNoReplace ? 1 : 0, fVsyncSmooth ? 1 : 0);
+ 				}
+ 				fSwapSync = fEarly && ss != 0;
+-				fVsyncAlign = fSwapSync && va != 0;
++				fVsyncAlign = fEarly && va != 0;    /* 0329: align the timer even when SwapWait answers at submit */
+ 				if (fEarly) {
+ 					IOLog("SWEET FB: swap completion %s (depth %u: SwapWait(N) waits for swap N%s to latch; sweetfb_swapsync=0 = answer at once), vsync timer %s\n",
+ 					    fSwapSync ? "honest" : "immediate", fSwapDepth, fSwapDepth == 1 ? "" : "-1", fVsyncAlign ? "follows the observed latch (sweetfb_vsyncalign=0 = free running)" : "free running");
+@@ -1113,6 +1127,9 @@
+ 		fFlushTicks = 1;
+ 	}
+ 	fVsync->setTimeoutUS(fVsyncUS);
++	fTearReq = 0;
++	fTearWorker = false;
++	fTearWorkerUp = false;
+ 	if (fEarly) {
+ 		fSwapTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::swapFired);
+ 		if (fSwapTimer == NULL || fWorkLoop->addEventSource(fSwapTimer) != kIOReturnSuccess) {
+@@ -1121,6 +1138,17 @@
+ 			IOLog("SWEET FB: no swap timer: direct frames wait for the vsync tick\n");
+ 		}
+ 	}
++	if (fScanout && fEarly && !fLatePresent && sweet_scanout_tear_enabled()) {
++		thread_t tearThread = NULL;
++		if (kernel_thread_start((thread_continue_t)&AppleCLCD::tearWorkerEntry, this, &tearThread) == KERN_SUCCESS) {
++			fTearWorker = true;
++			fTearWorkerUp = true;
++			thread_deallocate(tearThread);
++			IOLog("SWEET FB: tear-aligned presentation worker started\n");
++		} else {
++			IOLog("SWEET FB: no tear worker thread: direct frames wait on the work loop\n");
++		}
++	}
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+@@ -1296,12 +1324,28 @@
+ 		sender->setTimeoutUS(nextUS);
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0 && fb->gpuGateOpen(mach_absolute_time()) == 1;
++	const uint64_t nowV = mach_absolute_time();
++	bool fenceReady = !(fb->fDirty && fb->fScanout) || fb->scanoutFenceReady(nowV);
++	/* 0331: single-pipe direct scanout may only replace the scanned frame during blanking. */
++	bool tearReady = !(fb->fDirty && fb->fScanout) || sweet_scanout_tear_ready();
++	bool flush = !fb->fTearWorker && fb->fDirty && fenceReady && tearReady && (count % fb->fFlushTicks) == 0 && fb->gpuGateOpen(nowV) == 1;
++	if (!fb->fTearWorker && fb->fDirty && fb->fScanout && (!fenceReady || !tearReady)) {
++		if (!fenceReady) {
++			if (fb->fSwapTimer != NULL) {
++				fb->fSwapTimer->setTimeoutUS(250);
++			}
++		} else if (fb->fTearWorkerUp) {
++			fb->tearRequest();
++		} else if (fb->fSwapTimer != NULL) {
++			fb->fSwapTimer->setTimeoutUS(50);
++		}
++	}
+ 	uint8_t *rec = NULL;
+ 	SweetSurface *taken[4] = {};
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+ 		if (rec != NULL) {
++			fb->fScanFence = 0;
+ 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+ 			fb->fDirty = false;
+ 			memcpy(taken, fb->fPendHold, sizeof(taken));
+@@ -1314,7 +1358,7 @@
+ 		fb->present(rec);
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+-	if (fb->fZc) {
++	if (fb->fZc && !fb->fTearWorker) {
+ 		fb->zcPoll();
+ 	}
+ 	if (fb->fBlOK && fb->fBlPos != SWEET_FB_BL_STEPS && !dirty) {
+@@ -1350,6 +1394,40 @@
+  * 0229: the pending swap is taken only once the GPU work submitted before it has completed (it may be drawing that very
+  * framebuffer), or after 50 ms (a stuck GPU must not stop the display). Called with fLock held.
+  */
++/*
++ * 0329: the 0281 fresh GPU-fence drain used to busy-wait on the work loop inside scanoutPresent() (up to
++ * 16 ms per frame with the GPU compositor, delaying vsync timers and the next swap exactly like the old
++ * latch wait 0275 removed). Keep the same fence and bound, but poll it from the swap timer instead: a
++ * pending frame stays in fPending (fDirty) until this returns true, while the work loop keeps serving
++ * vsync notifications and other timers.
++ */
++bool
++AppleCLCD::scanoutFenceReady(uint64_t now)
++{
++	if (!fScanout) {
++		return true;
++	}
++	if (fScanFence == 0) {
++		const uint32_t fenceNow = sweet_gpu_fence_snapshot();
++		if (fenceNow != 0 && !sweet_gpu_fence_passed(fenceNow)) {
++			fScanFence = fenceNow;
++			fScanFenceAbs = now;
++			return false;
++		}
++		return true;
++	}
++	if (sweet_gpu_fence_passed(fScanFence)) {
++		return true;
++	}
++	uint64_t cap;
++	nanoseconds_to_absolutetime(16ull * NSEC_PER_MSEC, &cap);    /* 0281: 800 x 20 us */
++	if (now - fScanFenceAbs >= cap) {
++		fScanFence = 0;
++		return true;
++	}
++	return false;
++}
++
+ int
+ AppleCLCD::gpuGateOpen(uint64_t now)
+ {
+@@ -1371,6 +1449,118 @@
+ 	}
+ 	fSt.gpuHolds++;
+ 	return 0;
++}
++
++void
++AppleCLCD::tearRequest(void)
++{
++	if (!fTearWorkerUp) {
++		return;
++	}
++	if (__atomic_exchange_n(&fTearReq, 1u, __ATOMIC_ACQ_REL) == 0) {
++		thread_wakeup((event_t)&fTearReq);
++	}
++}
++
++void
++AppleCLCD::tearWorkerEntry(void *arg, wait_result_t wr __unused)
++{
++	((AppleCLCD *)arg)->tearWorkerLoop();
++}
++
++/*
++ * 0331: with sweetfb_tearwait=1 the work loop no longer waits for panel blanking: swapFired just wakes this
++ * thread, which presents the newest pending frame through the normal present() path. A blocking wait for
++ * the blanking boundary or the GPU fence therefore costs latency only on this worker, never on vsync
++ * notifications, SwapWait or other work-loop timers.
++ */
++
++void
++AppleCLCD::tearWorkerLoop(void)
++{
++	for (;;) {
++		while (!__atomic_load_n(&fTearReq, __ATOMIC_ACQUIRE)) {
++			assert_wait((event_t)&fTearReq, THREAD_UNINT);
++			if (__atomic_load_n(&fTearReq, __ATOMIC_ACQUIRE)) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			} else {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		}
++		while (__atomic_load_n(&fTearReq, __ATOMIC_ACQUIRE)) {
++			if (!fScanout || fPowerOff) {
++				__atomic_store_n(&fTearReq, 0, __ATOMIC_RELEASE);
++				break;
++			}
++			uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
++			SweetSurface *taken[4] = {};
++			uint32_t fence = 0, id = 0;
++			IOLockLock(fLock);
++			if (!fDirty) {
++				__atomic_store_n(&fTearReq, 0, __ATOMIC_RELEASE);
++				IOLockUnlock(fLock);
++				break;
++			}
++			memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
++			memcpy(taken, fPendHold, sizeof(taken));
++			bzero(fPendHold, sizeof(fPendHold));
++			fDirty = false;
++			fence = fPendFence;
++			id = get32(rec, 0x50);
++			__atomic_store_n(&fTearReq, 0, __ATOMIC_RELEASE);
++			IOLockUnlock(fLock);
++			/* Wait for the GPU work submitted before this swap (16 ms bound, off the work loop). */
++			if (fence != 0 && !sweet_gpu_fence_passed(fence)) {
++				uint64_t t0 = mach_absolute_time(), cap;
++				nanoseconds_to_absolutetime(16ull * NSEC_PER_MSEC, &cap);
++				while (!sweet_gpu_fence_passed(fence) && mach_absolute_time() - t0 < cap) {
++					zcPoll();
++					sweet_scanout_nap_us(100);
++				}
++			}
++			/* Poll while waiting for blanking so the previous frame's latch and holds progress. */
++			for (;;) {
++				zcPoll();
++				if (sweet_scanout_tear_ready()) {
++					break;
++				}
++				if (!fScanout || fPowerOff) {
++					break;
++				}
++				const uint32_t est = sweet_scanout_tear_delay_us();
++				if (est > 300) {
++					sweet_scanout_nap_us(250);
++				} else if (est > 60) {
++					sweet_scanout_nap_us(50);
++				} else {
++					sweet_scanout_nap_us(10);
++				}
++			}
++			if (!fScanout || fPowerOff) {
++				sweet_hold_release(taken);
++				__atomic_store_n(&fTearReq, 0, __ATOMIC_RELEASE);
++				break;
++			}
++			present(rec);
++			/* 0329: lock vsync notifications to the blanking boundary we just presented at, so the next
++			 * swap arrives ahead of the following blanking instead of drifting around the frame. */
++			notePhase(mach_absolute_time());
++			sweet_hold_release(taken);
++			/* Retire the latch here too, so holds/SwapWait/trace progress while the UI is idle. */
++			uint64_t t0 = mach_absolute_time(), cap;
++			nanoseconds_to_absolutetime(25ull * NSEC_PER_MSEC, &cap);
++			for (;;) {
++				zcPoll();
++				if ((int32_t)(__atomic_load_n(&fSwapDone, __ATOMIC_ACQUIRE) - id) >= 0) {
++					break;
++				}
++				if (mach_absolute_time() - t0 >= cap || __atomic_load_n(&fTearReq, __ATOMIC_ACQUIRE)) {
++					break;
++				}
++				sweet_scanout_nap_us(250);
++			}
++		}
++	}
+ }
+ 
+ void
+@@ -1382,6 +1572,10 @@
+ 	if (fb->fPowerOff) {
+ 		return;         /* the vsync tick runs the backlight ramp and redraws on power on */
+ 	}
++	if (fb->fTearWorker) {
++		fb->tearRequest();      /* 0331: presentation runs off the work loop */
++		return;
++	}
+ 	fb->zcPoll();           /* 0216: also kicked by SwapWait when it saw the latch, so the frame it waited for is released now */
+ 	fb->scanBlitPoll();     /* 0241: a GPU scan-out copy whose fence passed is scanned now */
+ 	fb->latchWatch();       /* 0217: while a frame is queued this timer comes back every 500 us */
+@@ -1405,6 +1599,27 @@
+ 		}
+ 	}
+ 	if (!fb->fDirty && !haveShow) {
++		IOLockUnlock(fb->fLock);
++		return;
++	}
++	/* 0329: async GPU fence wait for the frame about to be scanned; keep the work loop free. */
++	if (!haveShow && fb->fDirty && fb->fScanout) {
++		if (!fb->scanoutFenceReady(mach_absolute_time())) {
++			if (fb->fSwapTimer != NULL) {
++				fb->fSwapTimer->setTimeoutUS(250);
++			}
++			IOLockUnlock(fb->fLock);
++			return;
++		}
++		fb->fScanFence = 0;
++	}
++	/* 0331: do not submit during active scan lines; the worker wakes swapFired at blanking. */
++	if (fb->fScanout && !sweet_scanout_tear_ready()) {
++		if (fb->fTearWorkerUp) {
++			fb->tearRequest();
++		} else if (fb->fSwapTimer != NULL) {
++			fb->fSwapTimer->setTimeoutUS(250);
++		}
+ 		IOLockUnlock(fb->fLock);
+ 		return;
+ 	}
+@@ -1722,6 +1937,7 @@
+ 	sweet_hold_release(dropped);
+ 	sweet_hold_release(oldShow);
+ 	if (fEarly && !fPowerOff) {
++		sweet_input_boost();            /* keep the CPU/GPU boosted while frames are flowing */
+ 		fSwapTimer->setTimeoutUS(1);    /* scan it now: the MDP latches at its next vsync */
+ 	}
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+@@ -2748,20 +2964,10 @@
+ 	f.dst_w = dstW;
+ 	f.dst_h = dstH;
+ 	/*
+-	 * 0281: the panel reads this surface directly, so every draw into it must have finished. The
+-	 * 0229 gate fences only the work submitted before the swap arrived; a compositor that commits
+-	 * its draws later in the frame is not covered by that fence, and the still-undrawn region shows
+-	 * up as a black block that moves with the content. Drain the GPU to "now" before handing the
+-	 * frame over. Bounded at ~16 ms so a stuck GPU cannot stop the display.
++	 * 0329: swapFired()/vsyncFired() already waited for this frame's GPU fence asynchronously before
++	 * taking the pending swap; a blocking drain here (0281) put 7-10 ms of IODelay on the work loop
++	 * with the GPU compositor and delayed the vsync timer and swap timer for every frame.
+ 	 */
+-	{
+-		const uint32_t fenceNow = sweet_gpu_fence_snapshot();
+-		if (fenceNow != 0) {
+-			for (unsigned i = 0; i < 800 && !sweet_gpu_fence_passed(fenceNow); i++) {
+-				IODelay(20);
+-			}
+-		}
+-	}
+ 	/* A nonzero result is returned only before show programs or triggers the pipe. */
+ 	if (sweet_scanout_show(&f) != 0) {
+ 		sweet_hold(s, false);

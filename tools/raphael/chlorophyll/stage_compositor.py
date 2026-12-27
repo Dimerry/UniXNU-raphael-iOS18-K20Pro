@@ -74,6 +74,12 @@ bb_arm = os.path.join(root, 'private/var/tmp/bgmtl-bb.arm')
 with open(bb_arm, 'w') as f:
     f.write('armed by stage_compositor\n')
 os.chmod(bb_arm, 0o644)
+# iOS wipes /private/var/tmp on every boot; keep an armed marker on the data volume
+bb_persist = os.path.join(root, 'private/var/mobile/Library/Preferences/bgmtl-bb.arm')
+os.makedirs(os.path.dirname(bb_persist), exist_ok=True)
+with open(bb_persist, 'w') as f:
+    f.write('armed by stage_compositor\n')
+os.chmod(bb_persist, 0o644)
 for n in ('bgmtl-bb.off', 'bgmtl-bb.state'):
     p = os.path.join(root, 'private/var/tmp', n)
     if os.path.exists(p):

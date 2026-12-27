@@ -217,6 +217,7 @@ gpu_on(char *st, long n)
 }
 
 #define BB_ARM    "/private/var/tmp/bgmtl-bb.arm"
+#define BB_ARM_PERSIST "/private/var/mobile/Library/Preferences/bgmtl-bb.arm"
 #define BB_OFF    "/private/var/tmp/bgmtl-bb.off"
 #define BB_STATE  "/private/var/tmp/bgmtl-bb.state"
 
@@ -225,6 +226,13 @@ static int
 metal_mode(const char **why)
 {
 	char boot[64], st[160], line[160];
+	/* iOS clears /private/var/tmp on every boot, so the persistent marker under Preferences
+	 * keeps the Chlorophyll compositor armed across reboots. bgmtl-inject (built earlier, checks
+	 * the tmp marker itself) is loaded after this dylib: materialise the tmp arm marker here
+	 * before the check, while the tmp marker still works for push_backboardd.sh arm/disarm. */
+	if (!exists(BB_ARM) && exists(BB_ARM_PERSIST)) {
+		writefile(BB_ARM, "armed by persistent marker\n", O_TRUNC);
+	}
 	if (!exists(BB_ARM)) {
 		*why = "not armed";
 		return 0;

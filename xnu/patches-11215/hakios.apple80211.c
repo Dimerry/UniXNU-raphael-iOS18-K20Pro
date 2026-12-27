@@ -377,6 +377,14 @@ get(struct apple80211req *request)
 
 		return give(request, &answer, sizeof(answer));
 	}
+	case 106: {                             /* RSSI bounds and the auto-join threshold (16 bytes) */
+		struct {
+			uint32_t version;
+			int32_t rssi_min, rssi_max, rssi_threshold;
+		} answer = { .version = 1, .rssi_min = -95, .rssi_max = -20, .rssi_threshold = -80 };
+
+		return give(request, &answer, sizeof(answer));
+	}
 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
 		request->req_val = 1;
 		return 0;

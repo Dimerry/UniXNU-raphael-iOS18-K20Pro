@@ -1,0 +1,175 @@
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -56,6 +56,8 @@
+ #define RH_DB_ENTRY     24u
+ #define RH_DB_MAX       0x100000u /* policy bound, not a DT size */
+ #define RH_VRM          4u
++#define RH_ARC          3u
++#define RH_BCM          5u
+ #define RH_TIMEOUT_US   100000u
+ 
+ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+@@ -201,9 +203,9 @@
+ 				continue;
+ 			}
+ 			uint32_t addr = rh_read(rh_db, e + 16);
+-			if (slave != RH_VRM || (addr >> 16) != RH_VRM || (addr & 15u) ||
++			if ((slave != RH_VRM && slave != RH_ARC && slave != RH_BCM) || (addr >> 16) != slave || (addr & 3u) ||
+ 			    !rh_range(aux + rh_db16(e + 22), rh_db16(e + 20))) {
+-				printf("SWEET RPMH: invalid VRM entry for %s\n", res);
++				printf("SWEET RPMH: invalid VRM/ARC/BCM entry for %s\n", res);
+ 				return EINVAL;
+ 			}
+ 			*address = addr;
+@@ -233,9 +235,8 @@
+ 	    !(rh_read(rh_tcs, RH_IRQ_STATUS) & (1u << t));
+ }
+ 
+-/* enable=false: a single ENABLE=0 command (voltage and mode stay as they were). */
+ static int
+-rh_send(uint32_t address, unsigned mv, bool enable)
++rh_send_cmds(uint32_t address, unsigned ncmd, const uint32_t *offsets, const uint32_t *values)
+ {
+ 	int chosen = -1;
+ 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+@@ -282,19 +283,14 @@
+ 	}
+ 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+ 	rh_poisoned = true;
+-	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
+-	const uint32_t offsets[3] = {0, 8, 4};
+-	const uint32_t values[3] = {mv, 7, 1};
+-	const unsigned ncmd = enable ? 3 : 1;
+-	const uint32_t cmdmask = (1u << ncmd) - 1u;
+-	printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=%d irq-enable=%#x\n", t, mv, enable, irq_en);
++	const uint32_t cmdmask = (1u << ncmd) - 1u;
++	printf("SWEET RPMH: TCS%u ACTIVE %u commands at %#x (first %#x=%u) irq-enable=%#x\n", t, ncmd, address,
++	    offsets[0], values[0], irq_en);
+ 	for (unsigned c = 0; c < ncmd; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
+-		uint32_t off = enable ? offsets[c] : 4u;
+-		uint32_t val = enable ? values[c] : 0u;
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+-		    !rh_sync(cmd + RH_ADDR, address + off) ||
+-		    !rh_sync(cmd + RH_DATA, val)) {
++		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
++		    !rh_sync(cmd + RH_DATA, values[c])) {
+ 			return EIO;
+ 		}
+ 	}
+@@ -303,7 +299,7 @@
+ 		return EIO;
+ 	}
+ 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
+-	uint32_t irq = 0, idle = 0, status[3] = {0, 0, 0};
++	uint32_t irq = 0, idle = 0, status[4] = {0, 0, 0, 0};
+ 	bool done = false, progress = false;
+ 	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
+ 		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
+@@ -344,7 +340,54 @@
+ 	return 0;
+ }
+ 
++static int
++rh_send(uint32_t address, unsigned mv, bool enable)
++{
++	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
++	const uint32_t offsets[3] = {0, 8, 4};
++	const uint32_t values[3] = {mv, 7, 1};
++	if (!enable) {
++		const uint32_t off = 4u, val = 0u;
++		return rh_send_cmds(address, 1, &off, &val);
++	}
++	return rh_send_cmds(address, 3, offsets, values);
++}
++
+ /*
++ * 0334 (from ios-flame 0102/0120/0122): one RPMh active vote for any VRM, ARC
++ * or BCM resource, 1-4 offset/value commands. Used by the GPU bring-up to
++ * vote DDR (MC0) and memory NoC (SH0) to their top levels.
++ */
++int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
++
++int
++sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values)
++{
++	if (!res || !offsets || !values || n == 0 || n > 4) {
++		return EINVAL;
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	int error = EIO;
++	uint32_t address = 0;
++	if (rh_poisoned) {
++		printf("SWEET RPMH: previous uncertain transaction; refusing further access\n");
++		goto out;
++	}
++	error = rh_map();
++	if (!error) {
++		error = rh_lookup(res, &address);
++	}
++	if (!error) {
++		error = rh_send_cmds(address, n, offsets, values);
++	}
++out:
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
++
++/*
+  * Poco F1 WCN3990 rails (mainline sdm845-xiaomi-beryllium-common.dtsi):
+  * l5a 0.8 V (cx/mx), l7a 1.8 V (xo), l17a 1.304 V (rfa), l23a 3.3 V (ch1),
+  * l25a 3.3 V (ch0). s4a 1.8 V is a fixed always-on rail: never voted here.
+diff --git a/bsd/dev/sweet_a630.c b/bsd/dev/sweet_a630.c
+--- a/bsd/dev/sweet_a630.c
++++ b/bsd/dev/sweet_a630.c
+@@ -66,6 +66,7 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include "sweet_board.h"
++extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
+ 
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/vm/pmap.h, MACH_KERNEL_PRIVATE */
+@@ -4800,11 +4801,39 @@
+ 	gpu_gmu_state("reset again");
+ }
+ 
++/*
++ * 0334 (from ios-flame 0122): DDR (BCM MC0) and memory NoC (SH0) at their top
++ * levels. Nothing else votes them for the GPU; ABL's level left 8-thread CPU
++ * bandwidth at 13.7 GB/s (19.6 GB/s voted up) and the present blit 35% slower.
++ * BCM command: commit | valid | x (avg) | y (peak). Boot-arg sweetddr=0 leaves
++ * them alone.
++ */
+ static void
++a630_bus_vote(void)
++{
++	uint32_t on = 1;
++	if (!PE_parse_boot_argn("sweetddr", &on, sizeof(on)) || !on) {
++		return;
++	}
++	if (!sweet_board_raphael() && !sweet_board_beryllium()) {
++		return;
++	}
++	static const char *const bcm[] = { "MC0", "SH0" };
++	for (unsigned i = 0; i < sizeof(bcm) / sizeof(bcm[0]); i++) {
++		uint32_t off = 0, val = (1u << 30) | (1u << 29) | (0x3fffu << 14) | 0x3fffu;
++		int rc = sweet_rpmh_write(bcm[i], 1, &off, &val);
++		printf("SWEET GPU: bus vote %s top -> %d\n", bcm[i], rc);
++	}
++}
++
++static void
+ a630_run(int mode)
+ {
+ 	uint32_t gx_gdscr;
+ 
++	if (mode >= 4) {
++		a630_bus_vote();
++	}
+ 	printf("SWEET GPU: %s bring-up, stage %d (GPU 0x%x, GMU 0x%x, gpucc 0x%x, SMMU 0x%x)\n",
+ 	    gb->name, mode, GPU_PA, GMU_PA, GPUCC_PA, SMMU_PA);
+ 	gcc = ml_io_map(GCC_PA, GCC_SIZE);
