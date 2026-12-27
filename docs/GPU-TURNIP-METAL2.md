@@ -46,7 +46,7 @@
   - `NBQueue -getGPUPriority` / `-getBackgroundGPUPriority`（WidgetRenderer_Default 调用）；
   - 沿用 andromeda 的 `sm2_fill_limits()` 填充 `_MTLDevice limits` 表；
   - 设备打开时为 `NBBuffer` / `NBTexture` / `NBLibrary` / `NBFunction` / `NB*Pipeline` / `NBSampler` / `NBDepthStencil` / `NBEvent` / `NBSharedEvent` / `NBFence` / `NBQueue` / `NBCommandBuffer` / `NB*Encoder` / `NBHeap` 通过 `class_addProtocol` 声明对应公开 Metal 协议（仍保留 `MTLTextureImplementation` 私有协议）；`mtlsys` 的 `vertexFunction is not a MTLFunction` 警告消失，无新增 missing selector；
-  - `NB_RESOURCE_SPI` 增加 no-op `-makeAliasable`（`cameracaptured` 在允许 Metal 时原本因 `MISSING NBTexture -makeAliasable` 触发 NSInvalidArgumentException 崩溃循环）；
+  - `NB_RESOURCE_SPI` 增加 no-op `-makeAliasable`（`cameracaptured` 在允许 Metal 时原本因 `MISSING NBTexture -makeAliasable` 触发 NSInvalidArgumentException 崩溃循环；修复后已验证 cameracaptured 拿到 Turnip 设备且不再崩溃）；`NBRenderEncoder` 增加 `-setDepthClipMode:`（默认 clip 无操作，clamp 首次记录日志；此前 Maps 因 `MISSING NBRenderEncoder -setDepthClipMode:` 崩溃，修复后 Maps 可用 SweetMetal2 打开并渲染界面）；
   - `SweetMetal2.mm` 进程白名单内置 `iconservicesagent` / `Preferences` / `Settings` / `SpringBoard`，外部文件 `/var/local/mtl2-clients`，`backboardd` 需 `/var/local/mtl2-bb-allow` 标记（避免半初始化时误入合成器路径）；`mtl2-all` 文件可临时放行全部进程。
   - 日志：`/var/local/mtl2.log`，沙盒进程回退 `$HOME/Library/Caches/mtl2.log` / `/private/var/empty/Library/Caches/mtl2.log`。
 
@@ -73,7 +73,7 @@
 - 设备端安装：`tools/raphael/gpu-turnip/install-device.sh <SweetMetal2.bundle> [--reset-icons]`（要求 `/var/local/mtl2-bb-allow`、`/var/root/bgmtl-backup/iconservicesagent` 存在，SSH key 默认 `research/keys/raphael_ios_ed25519`）。
   - 安装脚本写入 `/var/local/mtl2-clients`（仅 `WidgetRenderer_Default`，排除 `chronod`），并通过 `set-ca-prefs.py` 将 `CAEnableDeepFramebuffer` / `CAEnableFramebufferCompression` / `CAEnableIOSurfaceCompression` 设为 `false`（全局、mobile、root 与 `com.apple.backboardd`）；随后需重启。
   - 验证结果：Safari 完整显示网页（文本、图片、登录页）；`sweetgpuubwc=1` 下 `vktest` 全过、`m2vtest` 0 错，主屏/设置合成正常；`/var/local/mtl2-clients` 排除 `chronod` 后其走 CPU 路径，`WidgetRenderer_Default` 仍可用 SweetMetal2；`mtlsys` 仅剩预期的 Apple7 查询失败，`vertexFunction is not a MTLFunction` 警告已消失。
-  - 兼容性 A/B：临时把 `Photos` / `Weather` 加入白名单后两者都能用 SweetMetal2 正常显示；但不要使用 `*`/`-chronod` 全放行：`com.apple.WebKit.GPU` 获得 Metal 后 Safari 页面变白（保持不列出时走 CPU 正常），`AegirPoster` 与 `cameracaptured` 在 `*` 下会崩溃（`cameracaptured` 的 `makeAliasable` 缺失已补）。因此日常保持 `/var/local/mtl2-clients` 仅 `WidgetRenderer_Default`。
+  - 兼容性 A/B：临时把 `Photos` / `Weather` / `Maps` 加入白名单后都能用 SweetMetal2 正常显示（Maps 地图瓦片区域因无网络/数据为黑，UI 正常且无崩溃）；`cameracaptured` 也用上 Metal 不再崩溃；但不要使用 `*`/`-chronod` 全放行：`com.apple.WebKit.GPU` 获得 Metal 后 Safari 页面变白（保持不列出时走 CPU 正常），`AegirPoster` 在 `*` 下会因 NanoUniverse assertion 崩溃。因此日常保持 `/var/local/mtl2-clients` 仅 `WidgetRenderer_Default`。
   - 修复 `install-device.sh` 上传 `iconservicesagent.new` 缺少 stdin 重定向导致二进制变成 0 字节、开机黑屏/SpringBoard 等待图标服务的问题（已用 `ls -l` 78,336 B 与 Settings 图标验证）。
 
 ## 回退
