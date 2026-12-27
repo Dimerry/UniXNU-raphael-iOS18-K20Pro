@@ -64,12 +64,15 @@
 
 - `tools/raphael/gpu-turnip/`：源码/补丁/构建安装说明（详见其 `README.md`）。
 - 本轮测试通过的最终内核与 recovery 镜像（`out/` 下，未跟踪）：
-  - `out/kernel.development.sweet.gpu-mtl2`（20,285,600 B，sha256 `679726b0015878d81f08469a5260bdfbc154840a25ce1b4f1f6b1dd49a0d0570`）
-  - `out/rec-ios18-gpu-mtl2-final.img`（67,108,864 B，sha256 `1e3304e8e34e09c0a42736b6563872e58b1a53ed8236836ec5a97cbf65eb82e5`）
-  - 启动参数在基线上增加 `sweetmtl=2`（仍保留 `chlorophyll=1` 字符串但不会命中，因为 `sweetmtl=2` 分支优先；可去掉 `chlorophyll=1`）。
+  - `out/kernel.development.sweet.gpu-mtl2-v2`（20,285,760 B，sha256 `c99ed6c3892ff9642eee89cf4ddd6df8cb1652961fbb4121448d662cbb8e6fdd`，含 0331–0334 + WebKit 10-bit 表面补丁）
+  - `out/rec-ios18-gpu-mtl2-v2-ubwc.img`（67,108,864 B，sha256 `cbb26ba6d894da4560870cd945c7b5ae002678a0f20e1de9c65f4d8b14092d78`，启动参数 `sweetmtl=2 sweetgpuubwc=1`，当前真机运行）
+  - `out/rec-ios18-gpu-mtl2-v2-noubwc.img`（67,108,864 B，sha256 `a240678e5535a3b51c5d75a312a04e9b1a80d000b2b2b68effd0afce8e3292b0`，仅 `sweetmtl=2`，UBWC 对照）
+  - 上一轮基线：`out/kernel.development.sweet.gpu-mtl2` / `out/rec-ios18-gpu-mtl2-final.img`（启动参数仅 `sweetmtl=2`）。
+  - 启动参数在基线上增加 `sweetmtl=2`（仍保留 `chlorophyll=1` 字符串但不会命中，因为 `sweetmtl=2` 分支优先；可去掉 `chlorophyll=1`；`sweetddr=0` 可关闭 0334 总线投票）。
 - 设备端安装：`tools/raphael/gpu-turnip/install-device.sh <SweetMetal2.bundle> [--reset-icons]`（要求 `/var/local/mtl2-bb-allow`、`/var/root/bgmtl-backup/iconservicesagent` 存在，SSH key 默认 `research/keys/raphael_ios_ed25519`）。
   - 安装脚本写入 `/var/local/mtl2-clients`（仅 `WidgetRenderer_Default`，排除 `chronod`），并通过 `set-ca-prefs.py` 将 `CAEnableDeepFramebuffer` / `CAEnableFramebufferCompression` / `CAEnableIOSurfaceCompression` 设为 `false`（全局、mobile、root 与 `com.apple.backboardd`）；随后需重启。
-  - 验证结果：Safari 完整显示网页（文本、图片、登录页）；`sweetgpuubwc=1` 下 `vktest` 全过、`m2vtest` 0 错，主屏/设置合成正常；`/var/local/mtl2-clients` 排除 `chronod` 后其走 CPU 路径，`WidgetRenderer_Default` 仍可用 SweetMetal2。
+  - 验证结果：Safari 完整显示网页（文本、图片、登录页）；`sweetgpuubwc=1` 下 `vktest` 全过、`m2vtest` 0 错，主屏/设置合成正常；`/var/local/mtl2-clients` 排除 `chronod` 后其走 CPU 路径，`WidgetRenderer_Default` 仍可用 SweetMetal2；`mtlsys` 仅剩预期的 Apple7 查询失败，`vertexFunction is not a MTLFunction` 警告已消失。
+  - 修复 `install-device.sh` 上传 `iconservicesagent.new` 缺少 stdin 重定向导致二进制变成 0 字节、开机黑屏/SpringBoard 等待图标服务的问题（已用 `ls -l` 78,336 B 与 Settings 图标验证）。
 
 ## 回退
 
@@ -79,7 +82,7 @@
 
 ## 已知限制 / 后续
 
-- 主屏小组件仍显示“等待中…”；`WidgetRenderer_Default` 已能用 SweetMetal2，但 `BarcodeScannerWidgetExtension` 仍在 WidgetKit Swift assertion 中崩溃（与本轮 GPU 栈无直接关系，可后续单独查）。
+- 主屏小组件仍显示“等待中…”；`WidgetRenderer_Default` 有/无 SweetMetal2 设备（已 A/B 测过 CPU 路径）都同样显示等待，且 `BarcodeScannerWidgetExtension` 仍在 WidgetKit Swift assertion 中崩溃，说明不是 `chronod`/Metal 设备是否分配的问题，需后续单独查 WidgetKit/chronod 数据链路。
 - 已完成并验证：`/var/local/mtl2-clients` 排除 `chronod`；CA 全局/backboardd 偏好写入；`sweetgpuubwc=1`；`0333` Safari/WebKit 10-bit 表面；`0334` RPMh MC0/SH0 总线投票。
 - 后续可选：
   1. 继续做 `sweetddr=0` / `sweetgpuubwc=0` 的性能与温度对比，确认默认值。
