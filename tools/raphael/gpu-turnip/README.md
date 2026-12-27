@@ -32,7 +32,7 @@ The kernel side is two patches in `xnu/patches-11215/`:
 | `mesa/tu_knl_darwin.cc` | Turnip `src/freedreno/vulkan/tu_knl_darwin.cc`: replaces the NativeAdreno KMD calls with the existing SweetAdreno630 IOKit ABI (`sweet_adreno_abi.h`). |
 | `mesa/patches/` | UniXNU Mesa patches (8) + ios-flame Turnip patch (`0100-sweet-fetch-gmem-min-draws.patch`) applied before `tu_knl_darwin.cc` is dropped in. |
 | `metal2/SweetMetal2.mm` | Metal plugin principal class `SweetMTL2Device`; adds process allow-listing, limits table fill, sandbox log fallback, etc. |
-| `metal2/NativeBridgeMetalFrontend.mm` | Metal API frontend over the bridge; adds `setResponsibleTaskIDs:count:` (QuartzCore iOS 18) and `getGPUPriority`/`getBackgroundGPUPriority` (WidgetRenderer). |
+| `metal2/NativeBridgeMetalFrontend.mm` | Metal API frontend over the bridge; adds `setResponsibleTaskIDs:count:` (QuartzCore iOS 18), `getGPUPriority`/`getBackgroundGPUPriority` (WidgetRenderer), and public Metal protocol conformance for the NB object classes (removes `vertexFunction is not a MTLFunction` NSLogs). |
 | `metal2/bridge-patches/` | Patches to metal2vulkan from ios-flame `phone/metal2/bridge/patches/` (semantics fixes + 8 MiB block pool + padded writer aliasing). |
 | `metal2/Info.plist` | Bundle plist (`NSPrincipalClass = SweetMTL2Device`). |
 | `air/runtime_examples.air` | Tiny AIR fixture used only for `NMB_FIXTURE_AIR` when compiling the bridge (selftest/m2vtest, not the runtime path). |

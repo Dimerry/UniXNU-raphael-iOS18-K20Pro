@@ -1613,6 +1613,26 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
  // MTLTextureImplementation." on every miss (~600 lines/s from backboardd while scrolling).
  {Protocol *tp=objc_getProtocol("MTLTextureImplementation");if(tp)class_addProtocol([NBTexture class],tp);
   NBLOG(@"native-metal: MTLTextureImplementation %s",tp?([NBTexture conformsToProtocol:tp]?"adopted":"not adopted"):"missing");}
+ // SweetMetal2: answer conformsToProtocol: for the public Metal protocols as well (Metal validation NSLogs
+ // "vertexFunction is not a MTLFunction." without it).  Conformance only answers the check; selectors still look up the
+ // methods above, and an unimplemented one reaches NBObject's doesNotRecognizeSelector missing-log hook.
+ class_addProtocol([NBBuffer class],@protocol(MTLBuffer));
+ class_addProtocol([NBTexture class],@protocol(MTLTexture));
+ class_addProtocol([NBLibrary class],@protocol(MTLLibrary));
+ class_addProtocol([NBFunction class],@protocol(MTLFunction));
+ class_addProtocol([NBComputePipeline class],@protocol(MTLComputePipelineState));
+ class_addProtocol([NBRenderPipeline class],@protocol(MTLRenderPipelineState));
+ class_addProtocol([NBSampler class],@protocol(MTLSamplerState));
+ class_addProtocol([NBDepthStencil class],@protocol(MTLDepthStencilState));
+ class_addProtocol([NBEvent class],@protocol(MTLEvent));
+ class_addProtocol([NBSharedEvent class],@protocol(MTLSharedEvent));
+ class_addProtocol([NBFence class],@protocol(MTLFence));
+ class_addProtocol([NBQueue class],@protocol(MTLCommandQueue));
+ class_addProtocol([NBCommandBuffer class],@protocol(MTLCommandBuffer));
+ class_addProtocol([NBComputeEncoder class],@protocol(MTLComputeCommandEncoder));
+ class_addProtocol([NBRenderEncoder class],@protocol(MTLRenderCommandEncoder));
+ class_addProtocol([NBBlitEncoder class],@protocol(MTLBlitCommandEncoder));
+ class_addProtocol([NBHeap class],@protocol(MTLHeap));
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
  return gDeviceObject;

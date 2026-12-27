@@ -46,7 +46,8 @@ $SSH 'cat /var/root/bgmtl-backup/iconservicesagent' > "$tmp/iconservicesagent.st
 sh "$here/patch-iconservicesagent.sh" "$tmp/iconservicesagent.stock" "$tmp/iconservicesagent.new" >/dev/null
 $SSH 'cat > /private/var/tmp/iconservicesagent.new && chmod 755 /private/var/tmp/iconservicesagent.new && \
 	chown root:wheel /private/var/tmp/iconservicesagent.new && \
-	mv -f /private/var/tmp/iconservicesagent.new /System/Library/CoreServices/iconservicesagent'
+	mv -f /private/var/tmp/iconservicesagent.new /System/Library/CoreServices/iconservicesagent' \
+	< "$tmp/iconservicesagent.new"
 
 if [ "$RESET_ICONS" = 1 ]; then
 	$SSH 'rm -rf /private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache/* /private/var/empty/Library/Caches/com.apple.iconservicesagent/* 2>/dev/null; \

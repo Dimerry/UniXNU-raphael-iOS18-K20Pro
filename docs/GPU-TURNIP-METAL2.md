@@ -45,6 +45,7 @@
   - `NBCommandBuffer -setResponsibleTaskIDs:count:`（QuartzCore iOS 18 调用，否则 unrecognized selector 崩溃）；
   - `NBQueue -getGPUPriority` / `-getBackgroundGPUPriority`（WidgetRenderer_Default 调用）；
   - 沿用 andromeda 的 `sm2_fill_limits()` 填充 `_MTLDevice limits` 表；
+  - 设备打开时为 `NBBuffer` / `NBTexture` / `NBLibrary` / `NBFunction` / `NB*Pipeline` / `NBSampler` / `NBDepthStencil` / `NBEvent` / `NBSharedEvent` / `NBFence` / `NBQueue` / `NBCommandBuffer` / `NB*Encoder` / `NBHeap` 通过 `class_addProtocol` 声明对应公开 Metal 协议（仍保留 `MTLTextureImplementation` 私有协议）；`mtlsys` 的 `vertexFunction is not a MTLFunction` 警告消失，无新增 missing selector；
   - `SweetMetal2.mm` 进程白名单内置 `iconservicesagent` / `Preferences` / `Settings` / `SpringBoard`，外部文件 `/var/local/mtl2-clients`，`backboardd` 需 `/var/local/mtl2-bb-allow` 标记（避免半初始化时误入合成器路径）；`mtl2-all` 文件可临时放行全部进程。
   - 日志：`/var/local/mtl2.log`，沙盒进程回退 `$HOME/Library/Caches/mtl2.log` / `/private/var/empty/Library/Caches/mtl2.log`。
 
