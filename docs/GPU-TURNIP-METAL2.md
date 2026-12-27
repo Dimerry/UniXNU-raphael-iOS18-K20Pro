@@ -76,6 +76,28 @@
   - 兼容性 A/B：临时把 `Photos` / `Weather` / `Maps` 加入白名单后都能用 SweetMetal2 正常显示（Maps 地图瓦片区域因无网络/数据为黑，UI 正常且无崩溃）；`cameracaptured` 也用上 Metal 不再崩溃；但不要使用 `*`/`-chronod` 全放行：`com.apple.WebKit.GPU` 获得 Metal 后 Safari 页面变白（保持不列出时走 CPU 正常），`AegirPoster` 在 `*` 下会因 NanoUniverse assertion 崩溃。因此日常保持 `/var/local/mtl2-clients` 仅 `WidgetRenderer_Default`。
   - 修复 `install-device.sh` 上传 `iconservicesagent.new` 缺少 stdin 重定向导致二进制变成 0 字节、开机黑屏/SpringBoard 等待图标服务的问题（已用 `ls -l` 78,336 B 与 Settings 图标验证）。
 
+
+## 性能分析（2026-12-27）
+
+现象：Settings 连续滚动时约 20–30 fps；`kern.sweet_gpu` 显示 GPU 在最高 585 MHz，但 `busy_pct` 只有 12–40%，不是 GPU 算力打满。
+
+实测（`kern.sweet_fb_trace` + frontend telemetry + Rust runtime 分段计时）：
+
+- 帧间隔中位 33.8 ms（~30 fps），`swap→scan` 中位 15.3 ms，`SwapWait` 中位 14.1 ms；编码 + GPU 约 20 ms，超过 16.7 ms 一帧预算，错过一个 VSync 后锁在 30 fps。
+- 单帧活跃路径（Settings，约 12–15 个 render pass / 100–140 draw / 5.8M 像素）：
+  - GPU `commit→complete`：~10.4 ms
+  - SweetMetal2 前端 + metal2vulkan 编码：~9–10 ms
+    - `nmb_render_draw`（实际进入 metal2vulkan `draw_primitives`）：97 次约 6.0 ms（~62 µs/draw）
+    - `endEncoding`：10 次约 2.0 ms（~205 µs/pass）
+    - `renderCommandEncoderWithDescriptor`：10 次约 0.7 ms
+  - `draw_primitives` 内部按 draw 平均约 60 µs：`settle_draw` 9.3 µs、`instantiate_draw` 7.4 µs、bind/descriptor 写入与 pipeline 选择 ~10.8 µs、动态状态/vertex buffer 准备 ~9 µs、`Recording::record`（实际 `vkCmd*`）~10.3 µs、其余状态机 ~13 µs。
+- 已尝试/排除：
+  - `TU_AUTOTUNE_ALGO=prefer_gmem`：帧率与 GPU 耗时基本不变；
+  - CA `ReduceTransparencyEnabled`、CA framebuffer 偏好：pass 数未明显减少，帧率无改善；
+  - Chlorophyll/bgmtl 回退 A/B：同样约 30 ms 帧间隔，无明显收益；
+  - **LTO**（bridge release `lto="fat"` + `codegen-units=1`）：bundle 20 MB → 15 MB，帧间隔中位 33.8 → 32.6 ms、均值 40.6 → 37.8 ms（约 5–10%，未达到 60 fps），已保留在最终 bundle18。
+- 结论：瓶颈在 metal2vulkan runtime 每 draw/pass 的翻译/状态规划 CPU 开销 + 60 Hz 帧预算锁相，不是 Adreno 640 性能不足。要回到 60 fps 需要在 runtime 内为 CoreAnimation 常见简单 draw/pass 做快速路径/缓存（目标：编码 + GPU < 16.7 ms），或减少 CA 的 render pass/draw 数。
+
 ## 回退
 
 - 删除 `/var/local/mtl2-bb-allow` 后重启 backboardd/系统：backboardd 不再拿 SweetMetal2 设备（可配合恢复 `/private/var/tmp/bgmtl-bb.arm` + 持久化 `/private/var/mobile/Library/Preferences/bgmtl-bb.arm` 回到 Chlorophyll 合成路径）。

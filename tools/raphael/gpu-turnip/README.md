@@ -105,6 +105,9 @@ sha2 = { version = "0.10", features = ["asm"] }
 [profile.release]
 panic = "unwind"
 debug = 1
+opt-level = 3
+lto = "fat"          # ~5-10% lower CPU overhead in the runtime; build ~5 min, bundle 20 MB -> 15 MB
+codegen-units = 1
 ```
 
 Build with Rust 1.98.0 (`rustup target add aarch64-apple-ios`; `rsproxy` mirror was used offline):
