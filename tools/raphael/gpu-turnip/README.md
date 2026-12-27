@@ -32,7 +32,7 @@ The kernel side is two patches in `xnu/patches-11215/`:
 | `mesa/tu_knl_darwin.cc` | Turnip `src/freedreno/vulkan/tu_knl_darwin.cc`: replaces the NativeAdreno KMD calls with the existing SweetAdreno630 IOKit ABI (`sweet_adreno_abi.h`). |
 | `mesa/patches/` | UniXNU Mesa patches (8) + ios-flame Turnip patch (`0100-sweet-fetch-gmem-min-draws.patch`) applied before `tu_knl_darwin.cc` is dropped in. |
 | `metal2/SweetMetal2.mm` | Metal plugin principal class `SweetMTL2Device`; adds process allow-listing, limits table fill, sandbox log fallback, etc. |
-| `metal2/NativeBridgeMetalFrontend.mm` | Metal API frontend over the bridge; adds `setResponsibleTaskIDs:count:` (QuartzCore iOS 18), `getGPUPriority`/`getBackgroundGPUPriority` (WidgetRenderer), and public Metal protocol conformance for the NB object classes (removes `vertexFunction is not a MTLFunction` NSLogs). |
+| `metal2/NativeBridgeMetalFrontend.mm` | Metal API frontend over the bridge; adds `setResponsibleTaskIDs:count:` (QuartzCore iOS 18), `getGPUPriority`/`getBackgroundGPUPriority` (WidgetRenderer), public Metal protocol conformance for the NB object classes (removes `vertexFunction is not a MTLFunction` NSLogs), and no-op `makeAliasable` for resources. |
 | `metal2/bridge-patches/` | Patches to metal2vulkan from ios-flame `phone/metal2/bridge/patches/` (semantics fixes + 8 MiB block pool + padded writer aliasing). |
 | `metal2/Info.plist` | Bundle plist (`NSPrincipalClass = SweetMTL2Device`). |
 | `air/runtime_examples.air` | Tiny AIR fixture used only for `NMB_FIXTURE_AIR` when compiling the bridge (selftest/m2vtest, not the runtime path). |
@@ -149,7 +149,8 @@ On device (SSH root `192.168.7.2`, key `research/keys/raphael_ios_ed25519`):
   rendering instead of a half-initialised compositor).
 - `/var/local/mtl2-clients` lists additional processes; built-ins in `SweetMetal2.mm` are `iconservicesagent`,
   `Preferences`, `Settings`, `SpringBoard`.  Only `WidgetRenderer_Default` is listed; keep `chronod` out (its CPU
-  widget path is correct, while its Metal path renders white; `* -chronod` also excludes it).  A file named
+  widget path is correct, while its Metal path renders white; `* -chronod` also excludes it).  Do not use `*`:
+  `com.apple.WebKit.GPU` with SweetMetal2 makes Safari pages white, and `AegirPoster` crashes.  A file named
   `mtl2-all` inside the bundle enables every process for debugging; remove it afterwards.
 - CA preferences: `set-ca-prefs.py` (called by `install-device.sh`) sets `CAEnableDeepFramebuffer`,
   `CAEnableFramebufferCompression` and `CAEnableIOSurfaceCompression` to false in the any-user global domain, the
