@@ -47,7 +47,7 @@
   - 沿用 andromeda 的 `sm2_fill_limits()` 填充 `_MTLDevice limits` 表；
   - 设备打开时为 `NBBuffer` / `NBTexture` / `NBLibrary` / `NBFunction` / `NB*Pipeline` / `NBSampler` / `NBDepthStencil` / `NBEvent` / `NBSharedEvent` / `NBFence` / `NBQueue` / `NBCommandBuffer` / `NB*Encoder` / `NBHeap` 通过 `class_addProtocol` 声明对应公开 Metal 协议（仍保留 `MTLTextureImplementation` 私有协议）；`mtlsys` 的 `vertexFunction is not a MTLFunction` 警告消失，无新增 missing selector；
   - `NB_RESOURCE_SPI` 增加 no-op `-makeAliasable`（`cameracaptured` 在允许 Metal 时原本因 `MISSING NBTexture -makeAliasable` 触发 NSInvalidArgumentException 崩溃循环；修复后已验证 cameracaptured 拿到 Turnip 设备且不再崩溃）；`NBRenderEncoder` 增加 `-setDepthClipMode:`（默认 clip 无操作，clamp 首次记录日志；此前 Maps 因 `MISSING NBRenderEncoder -setDepthClipMode:` 崩溃，修复后 Maps 可用 SweetMetal2 打开并渲染界面）；
-  - `SweetMetal2.mm` 进程白名单内置 `iconservicesagent` / `Preferences` / `Settings` / `SpringBoard`，外部文件 `/var/local/mtl2-clients`，`backboardd` 需 `/var/local/mtl2-bb-allow` 标记（避免半初始化时误入合成器路径）；`mtl2-all` 文件可临时放行全部进程。
+  - `SweetMetal2.mm` 进程白名单内置 `iconservicesagent` / `Preferences` / `Settings` / `SpringBoard`，外部文件 `/var/local/mtl2-clients`，`backboardd` 需 `/var/local/mtl2-bb-allow` 标记（避免半初始化时误入合成器路径）；`mtl2-all` 文件可临时放行全部进程。客户端列表支持 `*` 与同文件 `-NAME` 排除；另外硬编码拒绝 `com.apple.WebKit.GPU` / `com.apple.WebKit.WebContent` / `chronod` / `AegirPoster`（即使 `*` 或 `mtl2-all` 生效也始终拒绝），保证 Safari 走 WebContent CPU/10-bit surface 路径、chronod 走 CPU 路径，避免 AegirPoster NanoUniverse 崩溃。
   - 日志：`/var/local/mtl2.log`，沙盒进程回退 `$HOME/Library/Caches/mtl2.log` / `/private/var/empty/Library/Caches/mtl2.log`。
 
 ### iconservicesagent

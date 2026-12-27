@@ -116,6 +116,13 @@ static void missing(const char *cls, const char *sel)
 static bool listed(NSString *bundle)
 {
 	const char *name = getprogname();
+	/* Always-denied clients, even when '*' or mtl2-all is present: WebKit's GPU process breaks Safari
+	   rendering with a Metal device, WebContent must stay on the CPU/10-bit-surface path, chronod's CPU
+	   widget path is the working one, and AegirPoster aborts in NanoUniverse. */
+	static const char *const denied[] = { "com.apple.WebKit.GPU", "com.apple.WebKit.WebContent", "chronod", "AegirPoster", NULL };
+	for (int i = 0; denied[i]; i++)
+		if (!strcmp(name, denied[i]))
+			return false;
 	if (!strcmp(name, "backboardd"))
 		return access("/var/local/mtl2-bb-allow", F_OK) == 0;
 	/* Key system processes; some are sandboxed and cannot read the external list. */

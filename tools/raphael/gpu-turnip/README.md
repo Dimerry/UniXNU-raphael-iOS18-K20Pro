@@ -148,10 +148,13 @@ On device (SSH root `192.168.7.2`, key `research/keys/raphael_ios_ed25519`):
 - `/var/local/mtl2-bb-allow` must exist for `backboardd` (it is intentionally gated so a missing marker leaves stock/CPU
   rendering instead of a half-initialised compositor).
 - `/var/local/mtl2-clients` lists additional processes; built-ins in `SweetMetal2.mm` are `iconservicesagent`,
-  `Preferences`, `Settings`, `SpringBoard`.  Only `WidgetRenderer_Default` is listed; keep `chronod` out (its CPU
-  widget path is correct, while its Metal path renders white; `* -chronod` also excludes it).  Do not use `*`:
-  `com.apple.WebKit.GPU` with SweetMetal2 makes Safari pages white, and `AegirPoster` crashes.  A file named
-  `mtl2-all` inside the bundle enables every process for debugging; remove it afterwards.
+  `Preferences`, `Settings`, `SpringBoard`.  Only `WidgetRenderer_Default` is listed.  Tokens support `*` (all) and
+  `-NAME` (exclude); put exclusions in the same file, e.g. `* -chronod`.  `SweetMetal2.mm` also has a hard contract
+  denylist that always denies `com.apple.WebKit.GPU`, `com.apple.WebKit.WebContent`, `chronod` and `AegirPoster`
+  even if the file contains `*` or the bundle contains `mtl2-all`: WebKit's GPU process with a Metal device makes
+  Safari pages white, WebContent must stay on the CPU/10-bit-surface path, chronod's CPU widget path is the
+  working one, and AegirPoster aborts in NanoUniverse.  A file named `mtl2-all` inside the bundle enables every
+  other process for debugging; remove it afterwards.
 - CA preferences: `set-ca-prefs.py` (called by `install-device.sh`) sets `CAEnableDeepFramebuffer`,
   `CAEnableFramebufferCompression` and `CAEnableIOSurfaceCompression` to false in the any-user global domain, the
   global domain of mobile and root, and `com.apple.backboardd` for both users.  Without them backboardd picks the
