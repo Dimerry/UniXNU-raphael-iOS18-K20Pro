@@ -31,7 +31,7 @@ gitignore 的 `out/` 中）上验证：
 | 触控、按键 | GT9886（Normandy）触控，PON / 音量键（补丁 0260） |
 | GPU | Adreno 640 内核驱动（0261：GMU、HFI v2、GX、zap、CP、257–585 MHz 调频）；`sweetmtl=2` 启用 **SweetMetal2.bundle**（Turnip + metal2vulkan + Mesa freedreno）在设备上编译着色器并由 `backboardd` 合成 UI（`0331` 导入调用方页面，`0332` 发布 Metal 插件）；Chlorophyll 保留为回退。Settings 图标缺失已修复（`iconservicesagent` 增加 `SweetAdrenoUserClient` 白名单 + 清理图标缓存） |
 | Wi-Fi | `hakios` Apple80211/LinuxKPi/ath10k 协议栈：iOS 18 扫描和 ASSOCIATE 结构布局，从设置加入 WPA2 / WPA3-SAE，DHCP IPv4 + IPv6，Wi-Fi 关→开不崩溃，重启后保持，状态栏图标正确（配合 `WiFiManager` `LinkUpEventAfter4way` FeatureFlags 覆盖） |
-| Safari / WebKit | `0318` 为 JIT 代码模拟 arm64e PAC 指令（`RETAA`/`RETAB`、`PAC*`/`AUT*`、`LDRAA`/`LDRAB`、`PACGA`）；MobileSafari 和 WebContent 可运行并加载 HTTPS 页面（TLS、图片、文本）。`0333` 补充 WebKit WebContent 10-bit/planar IOSurface 兼容（待上机复核） |
+| Safari / WebKit | `0318` 为 JIT 代码模拟 arm64e PAC 指令（`RETAA`/`RETAB`、`PAC*`/`AUT*`、`LDRAA`/`LDRAB`、`PACGA`）；MobileSafari 和 WebContent 可运行并加载 HTTPS 页面（TLS、图片、文本）。`0333` 补充 WebKit WebContent 10-bit/planar IOSurface 兼容；写入全局/backboardd CA 偏好（关闭 deep framebuffer 与压缩）后 Safari 可完整显示网页文本、图片与登录页 |
 | 第三方 arm64 应用 | `0319` 让 AMFI dyld 策略对 arm64 同样开放 allow 位：已安装未签名的 arm64 Firefox 构建，经 `sweetuicache` 注册后可加载页面（WebKit WebContent） |
 | 蓝牙 | WCN3990 HCI（UART13）及电源轨已 bring-up（`0311`–`0313`）；`0317` 在内核中响应 LE Read Periodic Advertiser List Size，使 BLE 扫描不再因 `Command Disallowed` 失败。完整蓝牙功能仍在验证 |
 | USB SSH + 内核日志 | dropbear，仅使用**你自己的**公钥（`ssh_pubkey` 输入；留空则禁用 SSH）；内核日志走 UDP 5140（`tools/raphael/usblink.sh`） |
@@ -45,7 +45,7 @@ gitignore 的 `out/` 中）上验证：
 
 - 默认启动参数增加 `sweetmtl=2` 时，内核 `0332` 发布 `MetalPluginName=SweetMetal2`；`/System/Library/Extensions/SweetMetal2.bundle` 通过 metal2vulkan + Turnip 在设备上编译 Metal 着色器，`backboardd` / `SpringBoard` / `iconservicesagent` 等进程获得 Metal 设备。
 - 已在真机验证：Turnip `vktest` 全通过；`m2vtest` compute/render/import 0 错；系统 `MTLCreateSystemDefaultDevice()`、锁屏/主屏/设置合成；Settings 全部彩色图标；`SweetAudioTest`（48 kHz 立体声扬声器）通过；Wi‑Fi 与蓝牙正常。
-- 构建、安装、回退与已知限制见 [docs/GPU-TURNIP-METAL2.md](docs/GPU-TURNIP-METAL2.md) 和 [tools/raphael/gpu-turnip/README.md](tools/raphael/gpu-turnip/README.md)。`0333`（WebKit 10-bit 表面）与 `0334`（GPU 启动时 RPMh 投 MC0/SH0 总线票）已在本地编译通过，待上机 A/B。
+- 构建、安装、回退与已知限制见 [docs/GPU-TURNIP-METAL2.md](docs/GPU-TURNIP-METAL2.md) 和 [tools/raphael/gpu-turnip/README.md](tools/raphael/gpu-turnip/README.md)。`0333`（WebKit 10-bit 表面）与 `0334`（GPU 启动时 RPMh 投 MC0/SH0 总线票）已上机验证：Safari 页面正常显示，`sweetgpuubwc=1` 下 `vktest`/`m2vtest` 与主屏/设置合成通过；`/var/local/mtl2-clients` 仅保留 `WidgetRenderer_Default`（排除 `chronod`），CA 偏好由安装脚本写入。
 
 ## 背景
 
@@ -67,7 +67,7 @@ gitignore 的 `out/` 中）上验证：
 | 路径 | 内容 |
 | --- | --- |
 | `.github/workflows/` | 旧的工作流定义（内核、固件、root 镜像、镜像站）。已关闭 push 自动构建；内核在本地构建 |
-| `xnu/patches-11215/` | Heartwood 补丁系列：上游 Bergamota 0001–0259；raphael 0260–0306（板级/按键/触控、A640 GPU、RTC/电池、显示/scanout、cpufreq）；0302 geoblock，0303 usbctl；0310 Wi-Fi DHCP/链路，0311–0313/0317 蓝牙 WCN3990，0314 辅助注入，0315 Wi-Fi 首选路由，0318 arm64e PAC 模拟，0319 AMFI dyld 策略，0320 TFA9874 音频，0321–0323 音频 host clock/work interval/RT quantum，0324 owner-dataprotect（模拟 data-protection class，测试壁纸/PosterBoard），0325 定点微秒计时修正（19.2 MHz 定时器），0326 SweetSurface 1D 大宽度（16 MiB），0327 解锁亮度选择器修正（忽略 AppleARMBacklight 下的 16.16 selector 50 修正值），0328 iOS IOSurfaceSharedEvent（从 0298 抽出的 SweetSurface 共享事件/监听器/trap；Apple80211 106 RSSI_BOUNDS 修复为直接改 `hakios.apple80211.c`），0329 scanout fence 异步等待 + tear-align 呈现 worker（显示提交离开工作循环、vsync 相位锁到 blanking、帧活动驱动 CPU/GPU boost），0330 raphael cpufreq 等 GPU 启动完成后再写 OSM（启用 0307 三域调频，避免 GMU 抢跑失败），0331 GPU 导入调用方 VA（Turnip BoImport，`SWEET_GPU_SEL_IMPORT_VA`），0332 发布 SweetMetal2 Metal 插件（`sweetmtl=2`），0333 WebKit WebContent 10-bit/planar IOSurface 兼容（待复核），0334 GPU 启动时 RPMh 投 MC0/SH0 总线票（待复核） |
+| `xnu/patches-11215/` | Heartwood 补丁系列：上游 Bergamota 0001–0259；raphael 0260–0306（板级/按键/触控、A640 GPU、RTC/电池、显示/scanout、cpufreq）；0302 geoblock，0303 usbctl；0310 Wi-Fi DHCP/链路，0311–0313/0317 蓝牙 WCN3990，0314 辅助注入，0315 Wi-Fi 首选路由，0318 arm64e PAC 模拟，0319 AMFI dyld 策略，0320 TFA9874 音频，0321–0323 音频 host clock/work interval/RT quantum，0324 owner-dataprotect（模拟 data-protection class，测试壁纸/PosterBoard），0325 定点微秒计时修正（19.2 MHz 定时器），0326 SweetSurface 1D 大宽度（16 MiB），0327 解锁亮度选择器修正（忽略 AppleARMBacklight 下的 16.16 selector 50 修正值），0328 iOS IOSurfaceSharedEvent（从 0298 抽出的 SweetSurface 共享事件/监听器/trap；Apple80211 106 RSSI_BOUNDS 修复为直接改 `hakios.apple80211.c`），0329 scanout fence 异步等待 + tear-align 呈现 worker（显示提交离开工作循环、vsync 相位锁到 blanking、帧活动驱动 CPU/GPU boost），0330 raphael cpufreq 等 GPU 启动完成后再写 OSM（启用 0307 三域调频，避免 GMU 抢跑失败），0331 GPU 导入调用方 VA（Turnip BoImport，`SWEET_GPU_SEL_IMPORT_VA`），0332 发布 SweetMetal2 Metal 插件（`sweetmtl=2`），0333 WebKit WebContent 10-bit/planar IOSurface 兼容（已上机验证 Safari），0334 GPU 启动时 RPMh 投 MC0/SH0 总线票（`sweetddr=0` 可关） |
 | `xnu/gpu-abi/` | 内核/用户空间 GPU 接口头文件（SweetAdreno 用户客户端） |
 | `wifi/lx/` | 由 `tools/mk-ath10k.py` 编译进 `ath10k.o` 的 LinuxKPI + Linux ath10k + FreeBSD 兼容源码 |
 | `xnu/patches-11215/hakios.*` | Wi-Fi 胶水层：Apple80211 用户客户端、station 边界、网络接口、QMI/QRTR、ath10k LinuxKPI OS 层 |

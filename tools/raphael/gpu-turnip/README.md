@@ -21,9 +21,9 @@ The kernel side is two patches in `xnu/patches-11215/`:
   `MetalPluginClassName = SweetMTL2Device`, `IOGLBundleName = SweetMetal2` on `IOAcceleratorES` (Chlorophyll's
   `chlorophyll=1` branch is kept).  Without `sweetmtl=2` Metal still sees no device and the old path works unchanged.
 - `0333-sweet-surface-webcontent-10bit.patch` (from ios-flame `0104`/`0123`/`0124`) sums planar surface geometry and
-  remaps 10-bit WebContent surfaces to BGRA; `sweetsurf10=0/2` controls it.  **Compiled, pending device A/B.**
+  remaps 10-bit WebContent surfaces to BGRA; `sweetsurf10=0/2` controls it.  Verified on the phone: Safari renders full pages with the CA preferences below.
 - `0334-sweet-gpu-ddr-noc-vote.patch` (from ios-flame `0102`/`0120`/`0122`) adds a generic RPMh `sweet_rpmh_write()`
-  and votes BCM `MC0`/`SH0` at GPU bring-up; `sweetddr=0` disables it.  **Compiled, pending device A/B.**
+  and votes BCM `MC0`/`SH0` at GPU bring-up; `sweetddr=0` disables it.  Verified on the phone (works with `sweetgpuubwc=1`).
 
 ## Layout
 
@@ -148,8 +148,13 @@ On device (SSH root `192.168.7.2`, key `research/keys/raphael_ios_ed25519`):
 - `/var/local/mtl2-bb-allow` must exist for `backboardd` (it is intentionally gated so a missing marker leaves stock/CPU
   rendering instead of a half-initialised compositor).
 - `/var/local/mtl2-clients` lists additional processes; built-ins in `SweetMetal2.mm` are `iconservicesagent`,
-  `Preferences`, `Settings`, `SpringBoard`.  `WidgetRenderer_Default` and `chronod` are in the file list.  A file named
+  `Preferences`, `Settings`, `SpringBoard`.  Only `WidgetRenderer_Default` is listed; keep `chronod` out (its CPU
+  widget path is correct, while its Metal path renders white; `* -chronod` also excludes it).  A file named
   `mtl2-all` inside the bundle enables every process for debugging; remove it afterwards.
+- CA preferences: `set-ca-prefs.py` (called by `install-device.sh`) sets `CAEnableDeepFramebuffer`,
+  `CAEnableFramebufferCompression` and `CAEnableIOSurfaceCompression` to false in the any-user global domain, the
+  global domain of mobile and root, and `com.apple.backboardd` for both users.  Without them backboardd picks the
+  `b3a8` deep framebuffer and Core Animation draws nothing.  Reboot after installing.
 - `/var/local/mtl2.log` (0666) is the log; sandboxed processes fall back to `$HOME/Library/Caches/mtl2.log` or
   `/private/var/empty/Library/Caches/mtl2.log`.
 - `iconservicesagent`: the stock binary in `/System/Library/CoreServices/iconservicesagent` is patched by
@@ -158,7 +163,7 @@ On device (SSH root `192.168.7.2`, key `research/keys/raphael_ios_ed25519`):
   running executable).  Clear `/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache/*`
   once so previously blank icon cache entries are re-rendered through SweetMetal2.  `iconservicesagent` then logs
   `device Turnip Adreno (TM) 640` and renders Settings row icons through CoreImage.
-- `install-device.sh BUNDLE_DIR [--reset-icons]` does the bundle/copy/markers/iconservicesagent steps.
+- `install-device.sh BUNDLE_DIR [--reset-icons]` does the bundle/copy/markers/CA-prefs/iconservicesagent steps.
 
 ## Fallback / disable
 

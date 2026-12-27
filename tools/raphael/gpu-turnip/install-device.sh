@@ -33,9 +33,12 @@ $SSH "rm -rf /System/Library/Extensions/$(basename "$BUNDLE") && tar -xzf /priva
 
 # 2. State markers and client allow-list.
 $SSH "mkdir -p /var/local && echo allow > /var/local/mtl2-bb-allow && \
-	printf 'WidgetRenderer_Default\nchronod\n' > /var/local/mtl2-clients && \
+	printf 'WidgetRenderer_Default\n' > /var/local/mtl2-clients && \
 	: > /var/local/mtl2.log && chmod 666 /var/local/mtl2.log && \
 	rm -f /System/Library/Extensions/SweetMetal2.bundle/mtl2-all"
+
+# 2b. Core Animation Metal preferences: no deep (b3a8) framebuffer, no compression.
+python3 "$here/set-ca-prefs.py" "$KEY" "$PHONE"
 
 # 3. Re-sign iconservicesagent with the SweetAdrenoUserClient IOKit allowance (stock backup on device).
 $SSH 'cat /var/root/bgmtl-backup/iconservicesagent' > "$tmp/iconservicesagent.stock" 2>/dev/null || {
@@ -50,4 +53,4 @@ if [ "$RESET_ICONS" = 1 ]; then
 		/var/jb/usr/bin/killall -9 iconservicesagent 2>/dev/null || true'
 fi
 $SSH 'sync'
-echo "installed SweetMetal2.bundle, client markers, and patched iconservicesagent; reboot or restart backboardd/SpringBoard to load it"
+echo "installed SweetMetal2.bundle, client markers, CA preferences, and patched iconservicesagent; reboot to load them"
